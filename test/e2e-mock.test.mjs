@@ -757,3 +757,237 @@ test("E2E: tool-less side-call preserves parked turn, aliased tool_choice uses u
     fs.rmSync(home, { recursive: true, force: true })
   }
 })
+
+test(
+  "E2E: tolerant live-thread carry (superseded tool + stripped reminder + redaction), callerScope isolation, and keepStopped retry",
+  { skip: !hasCodex },
+  async () => {
+    const mock = await startMockUpstream((_req, res, n) => {
+      if (n === 1) {
+        writeSse(res, [
+          ["response.created", { type: "response.created", response: { id: "resp_tc1", status: "in_progress" } }],
+          ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "fc_tc1", type: "function_call", call_id: "call_tc1", name: "read_file", arguments: '{"path":"a.txt"}' } }],
+          ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "fc_tc1", type: "function_call", call_id: "call_tc1", name: "read_file", arguments: '{"path":"a.txt"}' } }],
+          ["response.completed", { type: "response.completed", response: { id: "resp_tc1", status: "completed", usage: { input_tokens: 40, output_tokens: 10, total_tokens: 50 } } }],
+        ])
+        return
+      }
+      if (n === 2) {
+        writeSse(res, [
+          ["response.created", { type: "response.created", response: { id: "resp_tc2", status: "in_progress" } }],
+          ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "msg_tc2", type: "message", role: "assistant", status: "in_progress", content: [] } }],
+          ["response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_tc2", output_index: 0, content_index: 0, delta: "File says alpha." }],
+          ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "msg_tc2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "File says alpha." }] } }],
+          ["response.completed", { type: "response.completed", response: { id: "resp_tc2", status: "completed", usage: { input_tokens: 60, output_tokens: 10, total_tokens: 70 } } }],
+        ])
+        return
+      }
+      if (n === 3) {
+        // Tolerant continuation on same thread!
+        writeSse(res, [
+          ["response.created", { type: "response.created", response: { id: "resp_tc3", status: "in_progress" } }],
+          ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "msg_tc3", type: "message", role: "assistant", status: "in_progress", content: [] } }],
+          ["response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_tc3", output_index: 0, content_index: 0, delta: "Confirmed alpha." }],
+          ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "msg_tc3", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Confirmed alpha." }] } }],
+          ["response.completed", { type: "response.completed", response: { id: "resp_tc3", status: "completed", usage: { input_tokens: 75, output_tokens: 8, total_tokens: 83 } } }],
+        ])
+        return
+      }
+      if (n === 4) {
+        // Caller B isolated fresh thread
+        writeSse(res, [
+          ["response.created", { type: "response.created", response: { id: "resp_tc4", status: "in_progress" } }],
+          ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "msg_tc4", type: "message", role: "assistant", status: "in_progress", content: [] } }],
+          ["response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_tc4", output_index: 0, content_index: 0, delta: "Isolated B." }],
+          ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "msg_tc4", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Isolated B." }] } }],
+          ["response.completed", { type: "response.completed", response: { id: "resp_tc4", status: "completed", usage: { input_tokens: 75, output_tokens: 8, total_tokens: 83 } } }],
+        ])
+        return
+      }
+      if (n === 5) {
+        // Caller A Turn 3 hits upstream 429 before any output -> keepStopped!
+        res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "2" })
+        res.end(JSON.stringify({ error: { message: "Rate limit exceeded", type: "rate_limit_error" } }))
+        return
+      }
+      // n === 6: Caller A retries Turn 3 -> MUST reuse same prompt_cache_key & NOT duplicate user message!
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "resp_tc6", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "msg_tc6", type: "message", role: "assistant", status: "in_progress", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_tc6", output_index: 0, content_index: 0, delta: "Recovered after 429." }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "msg_tc6", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Recovered after 429." }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "resp_tc6", status: "completed", usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 } } }],
+      ])
+    })
+
+    const home = makeTempHome(mock.port)
+    const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+    const tools = [
+      { type: "function", function: { name: "read_file", description: "Read file", parameters: { type: "object", properties: { path: { type: "string" } } } } },
+    ]
+
+    try {
+      // Turn 1a + 1b (Caller A): user with <system-reminder> + masked token, tool call, answer
+      const r1a = await runtime.handleChatCompletion(
+        {
+          model: "gpt-6.3-astra",
+          stream: false,
+          tools,
+          messages: [{ role: "user", content: "Read a.txt for {{EMAIL_1a2b3c4d}}\n<system-reminder>\nEphemeral hint.\n</system-reminder>" }],
+        },
+        { callerScope: "caller-A" },
+      )
+      const j1a = await r1a.json()
+      const r1b = await runtime.handleChatCompletion(
+        {
+          model: "gpt-6.3-astra",
+          stream: false,
+          tools,
+          messages: [
+            { role: "user", content: "Read a.txt for {{EMAIL_1a2b3c4d}}\n<system-reminder>\nEphemeral hint.\n</system-reminder>" },
+            j1a.choices[0].message,
+            { role: "tool", tool_call_id: "call_tc1", content: "alpha line 1\nalpha line 2" },
+          ],
+        },
+        { callerScope: "caller-A" },
+      )
+      const j1b = await r1b.json()
+      assert.equal(j1b.choices[0].message.content, "File says alpha.")
+
+      // Turn 2 (Caller A): client stripped <system-reminder>, unmasked email, rotated call_id, and superseded old tool output!
+      const turn2Msgs = [
+        { role: "user", content: "Read a.txt for alice@example.com" },
+        { role: "assistant", content: null, tool_calls: [{ id: "call_rotated", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] },
+        { role: "tool", tool_call_id: "call_rotated", content: "[Superseded by a newer read of this file]" },
+        { role: "assistant", content: "File says alpha." },
+        { role: "user", content: "Confirm what it said." },
+      ]
+      const r2 = await runtime.handleChatCompletion(
+        { model: "gpt-6.3-astra", stream: false, tools, messages: turn2Msgs },
+        { callerScope: "caller-A" },
+      )
+      const j2 = await r2.json()
+      assert.equal(j2.choices[0].message.content, "Confirmed alpha.")
+      assert.equal(
+        mock.captured[2].body.prompt_cache_key,
+        mock.captured[0].body.prompt_cache_key,
+        "tolerant live-thread carry must preserve prompt_cache_key across superseded tool + stripped reminder + redaction drift",
+      )
+
+      // Caller B sends the EXACT SAME history without sessionKey -> MUST NOT reuse Caller A's thread!
+      const rB = await runtime.handleChatCompletion(
+        { model: "gpt-6.3-astra", stream: false, tools, messages: turn2Msgs },
+        { callerScope: "caller-B" },
+      )
+      const jB = await rB.json()
+      assert.equal(jB.choices[0].message.content, "Isolated B.")
+      assert.notEqual(
+        mock.captured[3].body.prompt_cache_key,
+        mock.captured[0].body.prompt_cache_key,
+        "different callerScope must never reuse another caller's live thread",
+      )
+
+      // Turn 3 (Caller A): hits 429 before any output -> thread preserved as stopped
+      const turn3Msgs = [
+        ...turn2Msgs,
+        { role: "assistant", content: "Confirmed alpha." },
+        { role: "user", content: "Now summarize." },
+      ]
+      await assert.rejects(
+        () => runtime.handleChatCompletion({ model: "gpt-6.3-astra", stream: true, tools, messages: turn3Msgs }, { callerScope: "caller-A" }),
+        (err) => err.status === 429,
+      )
+
+      // Turn 3 retry (Caller A): exact retry reuses SAME prompt_cache_key and does NOT duplicate "Now summarize."
+      const r3 = await runtime.handleChatCompletion(
+        { model: "gpt-6.3-astra", stream: false, tools, messages: turn3Msgs },
+        { callerScope: "caller-A" },
+      )
+      const j3 = await r3.json()
+      assert.equal(j3.choices[0].message.content, "Recovered after 429.")
+      assert.equal(
+        mock.captured[5].body.prompt_cache_key,
+        mock.captured[0].body.prompt_cache_key,
+        "retry after failed turn must preserve live thread and prompt_cache_key",
+      )
+      const summarizeCount = mock.captured[5].body.input.filter(
+        (it) => it.type === "message" && it.role === "user" && JSON.stringify(it).includes("Now summarize."),
+      ).length
+      assert.equal(summarizeCount, 1, "stopped-turn retry must not duplicate the user prompt")
+    } finally {
+      await runtime.close()
+      await mock.close()
+      fs.rmSync(home, { recursive: true, force: true })
+    }
+  },
+)
+
+test(
+  "E2E: stream idle stall watchdog returns 504 and CODEX_TUI_MAX_PARKED evicts oldest parked turn FIFO",
+  { skip: !hasCodex },
+  async () => {
+    const heldResponses = []
+    const mock = await startMockUpstream((_req, res, n) => {
+      if (n === 1) {
+        // Hang after response.created to trigger idle stall watchdog
+        res.writeHead(200, { "Content-Type": "text/event-stream" })
+        res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_stall", status: "in_progress" } })}\n\n`)
+        heldResponses.push(res)
+        return
+      }
+      // Requests 2, 3, 4: each triggers a parked tool call on distinct sessions
+      const cid = `call_cap_${n}`
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: `resp_cap_${n}`, status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: `fc_${n}`, type: "function_call", call_id: cid, name: "ping", arguments: "{}" } }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: `fc_${n}`, type: "function_call", call_id: cid, name: "ping", arguments: "{}" } }],
+        ["response.completed", { type: "response.completed", response: { id: `resp_cap_${n}`, status: "completed", usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 } } }],
+      ])
+    })
+
+    const home = makeTempHome(mock.port)
+    const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+    const prevIdle = process.env.CODEX_TUI_IDLE_TIMEOUT_MS
+    const prevMaxParked = process.env.CODEX_TUI_MAX_PARKED
+    const tools = [{ type: "function", function: { name: "ping", description: "Ping", parameters: { type: "object", properties: {} } } }]
+
+    try {
+      // 1. Idle watchdog fires 504 on stalled stream
+      process.env.CODEX_TUI_IDLE_TIMEOUT_MS = "350"
+      await assert.rejects(
+        () =>
+          runtime.handleChatCompletion({
+            model: "gpt-6.3-astra",
+            stream: true,
+            messages: [{ role: "user", content: "Stall test" }],
+          }),
+        (err) => err.status === 504 && /stalled/i.test(err.message),
+      )
+
+      // 2. MAX_PARKED=2 evicts oldest parked turn FIFO when 3rd turn parks
+      process.env.CODEX_TUI_IDLE_TIMEOUT_MS = "10000"
+      process.env.CODEX_TUI_MAX_PARKED = "2"
+      for (const s of ["s1", "s2", "s3"]) {
+        const resp = await runtime.handleChatCompletion(
+          { model: "gpt-6.3-astra", stream: false, tools, messages: [{ role: "user", content: `ping ${s}` }] },
+          { sessionKey: s, callerScope: `scope-${s}` },
+        )
+        assert.equal(resp.status, 200)
+      }
+      assert.equal(runtime.parkedTurns.size, 2, "parkedTurns must be capped at CODEX_TUI_MAX_PARKED")
+      const keptSessions = [...runtime.parkedTurns.values()].map((p) => p.sessionKey)
+      assert.deepEqual(keptSessions, ["s2", "s3"], "oldest parked turn s1 must be evicted FIFO")
+    } finally {
+      for (const r of heldResponses) {
+        try { r.end() } catch {}
+      }
+      if (prevIdle === undefined) delete process.env.CODEX_TUI_IDLE_TIMEOUT_MS
+      else process.env.CODEX_TUI_IDLE_TIMEOUT_MS = prevIdle
+      if (prevMaxParked === undefined) delete process.env.CODEX_TUI_MAX_PARKED
+      else process.env.CODEX_TUI_MAX_PARKED = prevMaxParked
+      await runtime.close()
+      await mock.close()
+      fs.rmSync(home, { recursive: true, force: true })
+    }
+  },
+)

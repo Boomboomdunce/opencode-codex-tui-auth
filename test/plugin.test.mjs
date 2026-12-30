@@ -160,3 +160,24 @@ test("mapRateLimitsResponse converts primary/secondary/extra windows and credits
   assert.equal(mapped.windows[1].used, 34)
   assert.equal(mapped.windows[2].name, "Spark · 5 hours")
 })
+
+test("CODEX_TUI_REQUIRE_CALLER=1 rejects requests without X-Magpie-Caller-Id", async () => {
+  const prev = process.env.CODEX_TUI_REQUIRE_CALLER
+  process.env.CODEX_TUI_REQUIRE_CALLER = "1"
+  try {
+    const hooks = await CodexTuiPlugin()
+    const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: "home:/tmp/nonexistent", refresh: "home:/tmp/nonexistent" }))
+    const res = await loaded.fetch("codex-tui://local/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 403)
+    const err = await res.json()
+    assert.match(err.error.message, /caller/i)
+  } finally {
+    if (prev === undefined) delete process.env.CODEX_TUI_REQUIRE_CALLER
+    else process.env.CODEX_TUI_REQUIRE_CALLER = prev
+    await shutdownPool()
+  }
+})

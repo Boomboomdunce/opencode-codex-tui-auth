@@ -46,7 +46,10 @@ magpie plugin add /path/to/opencode-codex-tui-auth
 | `CODEX_TUI_BASE_INSTRUCTIONS` | 空 | 若设置，固定作为 `baseInstructions`，客户端 system prompt 归入 `developerInstructions` |
 | `CODEX_TUI_DAEMON_IDLE_MS` | `600000` (10m) | 账号空闲后自动退出常驻 `codex app-server` 的时间 |
 | `CODEX_TUI_PARK_TIMEOUT_MS` | `1800000` (30m) | 等待客户端回传工具结果的最长挂起时间 |
+| `CODEX_TUI_MAX_PARKED` | `32` | 单账号同时挂起等待工具结果的上限（超限 FIFO 淘汰） |
 | `CODEX_TUI_TURN_TIMEOUT_MS` | `900000` (15m) | 单步生成的最长超时时间 |
+| `CODEX_TUI_IDLE_TIMEOUT_MS` | `240000` (4m) | 流式响应无进展停滞超时上限（超时返回 HTTP 504） |
+| `CODEX_TUI_REQUIRE_CALLER` | `0` | 设为 `1` 时要求共享网关提供 `X-Magpie-Caller-Id` |
 | `CODEX_TUI_NPM_REGISTRY` | `https://registry.npmjs.org` | 自动下载 `@openai/codex` 时使用的 npm 镜像地址 |
 
 ## 开发与测试

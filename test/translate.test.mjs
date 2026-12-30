@@ -7,6 +7,7 @@ import { readCodexModelsCacheMeta } from "../lib/models.mjs"
 import { classifyUpstreamError } from "../lib/pool.mjs"
 import {
   applyToolChoice,
+  buildMessageRows,
   extractInstructions,
   extractReasoningEffort,
   extractReasoningSummary,
@@ -15,12 +16,16 @@ import {
   formatOpenAIUsage,
   formatSseChunk,
   isPrefixMatch,
+  isTolerantPrefixMatch,
   messageDigests,
   messagesToInjectItems,
   messageToTurnInputs,
+  normalizeCallIds,
   normalizeDynamicTools,
   normalizeModelId,
+  sameTextUpToMasking,
   sanitizeSchema,
+  stripTransientBlocks,
 } from "../lib/translate.mjs"
 
 test("normalizeModelId strips provider prefix and defaults cleanly", () => {
@@ -33,6 +38,8 @@ test("normalizeModelId strips provider prefix and defaults cleanly", () => {
 test("extractReasoningEffort and extractReasoningSummary support all Codex 0.180+ efforts", () => {
   assert.equal(extractReasoningEffort({ reasoning_effort: "high" }), "high")
   assert.equal(extractReasoningEffort({ reasoningEffort: "xhigh" }), "xhigh")
+  assert.equal(extractReasoningEffort({}, "max"), "max")
+  assert.equal(extractReasoningEffort({ reasoning_effort: "low" }, "high"), "low")
   assert.equal(extractReasoningEffort({ reasoning: { effort: "low" } }), "low")
   assert.equal(extractReasoningEffort({ reasoning_effort: "max" }), "max")
   assert.equal(extractReasoningEffort({ reasoning_effort: "ultra" }), "ultra")
@@ -376,4 +383,72 @@ test("readCodexModelsCacheMeta reads context_window from codex models_cache.json
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("normalizeCallIds, stripTransientBlocks, sameTextUpToMasking, and tolerant prefix matching", () => {
+  // 1. Call ID rotation + Magpie tool-result note normalization
+  const a = [
+    { role: "user", content: "read a.txt" },
+    { role: "assistant", content: null, tool_calls: [{ id: "call_aaa", type: "function", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "call_aaa", content: "file content line 1\nline 2" },
+    { role: "user", content: "[From the result of read (tool call call_aaa):]\nSee image" },
+    { role: "assistant", content: "Done." },
+  ]
+  const b = [
+    { role: "user", content: "read a.txt" },
+    { role: "assistant", content: null, tool_calls: [{ id: "call_zzz", type: "function", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "call_zzz", content: "[Superseded by a newer read of this file]" },
+    { role: "user", content: "[From the result of read (tool call call_zzz):]\nSee image" },
+    { role: "assistant", content: "Done." },
+    { role: "user", content: "Next question" },
+  ]
+  const normA = normalizeCallIds(a)
+  assert.equal(normA[1].tool_calls[0].id, "#0")
+  assert.equal(normA[2].tool_call_id, "#0")
+  assert.ok(normA[3].content.includes("(tool call #0)"))
+
+  assert.equal(isTolerantPrefixMatch(buildMessageRows(a), buildMessageRows(b)), true)
+
+  // 2. Transient <system-reminder> removed on next turn
+  assert.equal(stripTransientBlocks("Fix bug\n<system-reminder>\nToday is Monday.\n</system-reminder>"), "Fix bug")
+  const remStored = buildMessageRows([
+    { role: "user", content: "Fix bug\n<system-reminder>\nToday is Monday.\n</system-reminder>" },
+    { role: "assistant", content: "Fixed." },
+  ])
+  const remNext = buildMessageRows([
+    { role: "user", content: "Fix bug" },
+    { role: "assistant", content: "Fixed." },
+    { role: "user", content: "Verify it" },
+  ])
+  assert.equal(isTolerantPrefixMatch(remStored, remNext), true)
+
+  // 3. Magpie privacy redaction drift
+  assert.equal(sameTextUpToMasking("Contact {{EMAIL_a1b2c3d4}} now", "Contact alice@example.com now"), true)
+  assert.equal(sameTextUpToMasking("Contact {{EMAIL_a1b2c3d4}} now", "Contact {{EMAIL_deadbeef}} now"), true)
+  assert.equal(sameTextUpToMasking("Contact {{EMAIL_a1b2c3d4}} now", "Different text"), false)
+  const maskStored = buildMessageRows([
+    { role: "user", content: "Email {{EMAIL_a1b2c3d4}} about deploy" },
+    { role: "assistant", content: "Sent." },
+  ])
+  const maskNext = buildMessageRows([
+    { role: "user", content: "Email alice@example.com about deploy" },
+    { role: "assistant", content: "Sent." },
+    { role: "user", content: "Thanks" },
+  ])
+  assert.equal(isTolerantPrefixMatch(maskStored, maskNext), true)
+
+  // 4. Rejects real substantive edits in user or assistant messages
+  const editedUser = buildMessageRows([
+    { role: "user", content: "Fix a DIFFERENT bug" },
+    { role: "assistant", content: "Fixed." },
+    { role: "user", content: "Verify it" },
+  ])
+  assert.equal(isTolerantPrefixMatch(remStored, editedUser), false)
+
+  const editedAsst = buildMessageRows([
+    { role: "user", content: "Fix bug" },
+    { role: "assistant", content: "Different reply." },
+    { role: "user", content: "Verify it" },
+  ])
+  assert.equal(isTolerantPrefixMatch(remStored, editedAsst), false)
 })

@@ -46,7 +46,10 @@ After installation, sign in under **Providers → Add → Codex (codex TUI)**, t
 | `CODEX_TUI_BASE_INSTRUCTIONS` | Empty | Optional fixed `baseInstructions`; client system prompts move into `developerInstructions` |
 | `CODEX_TUI_DAEMON_IDLE_MS` | `600000` (10m) | Idle timeout before an account's `codex app-server` daemon exits |
 | `CODEX_TUI_PARK_TIMEOUT_MS` | `1800000` (30m) | Maximum wait time for a client to return tool results for a parked turn |
+| `CODEX_TUI_MAX_PARKED` | `32` | Maximum concurrent parked tool-call turns per account (FIFO eviction) |
 | `CODEX_TUI_TURN_TIMEOUT_MS` | `900000` (15m) | Maximum timeout for a single generation step |
+| `CODEX_TUI_IDLE_TIMEOUT_MS` | `240000` (4m) | Stream stall timeout with no model progress (returns HTTP 504) |
+| `CODEX_TUI_REQUIRE_CALLER` | `0` | Set to `1` on shared gateways to require `X-Magpie-Caller-Id` |
 | `CODEX_TUI_NPM_REGISTRY` | `https://registry.npmjs.org` | npm registry mirror used when auto-downloading `@openai/codex` |
 
 ## Development & Tests

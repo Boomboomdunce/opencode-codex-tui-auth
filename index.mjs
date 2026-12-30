@@ -26,6 +26,7 @@ import {
   toMagpieModelMap,
 } from "./lib/models.mjs"
 import { AccountPool, CodexTuiError } from "./lib/pool.mjs"
+import { sha256 } from "./lib/translate.mjs"
 import { readAccountUsage } from "./lib/usage.mjs"
 
 export { PROVIDER_ID, PROVIDER_NAME }
@@ -253,17 +254,38 @@ export const CodexTuiPlugin = async ({ client } = {}) => {
         return {
           baseURL: "codex-tui://local",
           apiKey: "codex-tui",
-          fetch: async (_input, init = {}) => {
+          fetch: async (input, init = {}) => {
             try {
+              const hdrs = init?.headers ?? (input instanceof Request ? input.headers : undefined)
+              const callerId = headerValue(hdrs, "x-magpie-caller-id")
+              const callerVia = headerValue(hdrs, "x-magpie-caller-via")
+              const callerAgent = headerValue(hdrs, "x-magpie-caller-agent") || headerValue(hdrs, "x-codex-tui-caller")
+              const subagentId = headerValue(hdrs, "x-magpie-subagent")
+              const effortHeader = headerValue(hdrs, "x-magpie-effort") || null
+              if (process.env.CODEX_TUI_REQUIRE_CALLER === "1" && !callerId) {
+                return jsonErrorResponse(
+                  new CodexTuiError(403, "codex-tui: shared mode requires an authenticated Magpie gateway caller key", {
+                    type: "permission_error",
+                  }),
+                )
+              }
               const runtime = await getRuntimeForAuth(auth, { signal: init.signal, allowInstall: false })
               const body = await parseRequestBody(init)
-              const sessionKey =
-                headerValue(init.headers, "x-codex-tui-session") ||
-                headerValue(init.headers, "x-magpie-session") ||
-                headerValue(init.headers, "session-id") ||
+              const baseSession =
+                headerValue(hdrs, "x-codex-tui-session") ||
+                headerValue(hdrs, "x-magpie-session") ||
+                headerValue(hdrs, "x-magpie-conversation") ||
+                headerValue(hdrs, "session-id") ||
                 String(body?.prompt_cache_key || "").trim()
+              const sessionKey = baseSession && subagentId ? `${baseSession}::${subagentId}` : baseSession || subagentId
+              const callerScope =
+                callerId || callerVia || callerAgent || subagentId
+                  ? sha256(JSON.stringify([callerId, callerVia, callerAgent, subagentId]))
+                  : ""
               return await runtime.handleChatCompletion(body, {
+                callerScope,
                 sessionKey,
+                effortHeader,
                 signal: init.signal,
               })
             } catch (err) {
