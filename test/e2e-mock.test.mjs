@@ -1,0 +1,374 @@
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import fs from "node:fs"
+import http from "node:http"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import { findSupportedCodex, isVersionSupported } from "../lib/codex-bin.mjs"
+import { AccountRuntime } from "../lib/pool.mjs"
+
+const found = findSupportedCodex()
+const hasCodex = Boolean(found.bin && found.version && isVersionSupported(found.version))
+
+function decodeBody(req, rawBuf) {
+  const enc = String(req.headers["content-encoding"] || "").toLowerCase()
+  if (enc === "zstd") {
+    const out = execFileSync("zstd", ["-d"], { input: rawBuf })
+    return JSON.parse(out.toString("utf8"))
+  }
+  return JSON.parse(rawBuf.toString("utf8"))
+}
+
+function writeSse(res, events) {
+  res.writeHead(200, { "Content-Type": "text/event-stream" })
+  for (const [ev, data] of events) {
+    res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`)
+  }
+  res.end()
+}
+
+async function readSse(response) {
+  const text = await response.text()
+  const chunks = []
+  for (const block of text.split(/\n\n+/)) {
+    const line = block
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l.startsWith("data: "))
+    if (!line) continue
+    const data = line.slice(6)
+    if (data === "[DONE]") continue
+    chunks.push(JSON.parse(data))
+  }
+  return chunks
+}
+
+function startMockUpstream(handler) {
+  return new Promise((resolve) => {
+    const captured = []
+    const srv = http.createServer((req, res) => {
+      const parts = []
+      req.on("data", (c) => parts.push(c))
+      req.on("end", () => {
+        const buf = Buffer.concat(parts)
+        let body = null
+        try {
+          body = decodeBody(req, buf)
+        } catch {
+          body = buf.toString("utf8")
+        }
+        const entry = { path: req.url, headers: req.headers, body }
+        captured.push(entry)
+        handler(entry, res, captured.length)
+      })
+    })
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address()
+      resolve({
+        port: addr.port,
+        captured,
+        close: () => new Promise((r) => srv.close(() => r())),
+      })
+    })
+  })
+}
+
+function makeTempHome(port) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-tui-e2e-"))
+  fs.writeFileSync(
+    path.join(dir, "config.toml"),
+    [
+      'model_provider = "mock"',
+      'model = "gpt-6.3-astra"',
+      "",
+      "[model_providers.mock]",
+      'name = "Mock"',
+      `base_url = "http://127.0.0.1:${port}/v1"`,
+      'wire_api = "responses"',
+      "requires_openai_auth = false",
+      "",
+    ].join("\n"),
+    { mode: 0o600 },
+  )
+  return dir
+}
+
+function cleanEnv() {
+  const env = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue
+    if (k.toUpperCase().endsWith("_PROXY") || k.toUpperCase().startsWith("MAGPIE_")) continue
+    env[k] = v
+  }
+  env.NO_PROXY = "127.0.0.1,localhost"
+  return env
+}
+
+test("E2E: streaming text + reasoning + parallel dynamic tools (including reserved `exec`) + live continuation", { skip: !hasCodex }, async () => {
+  const mock = await startMockUpstream((_req, res, n) => {
+    if (n === 1) {
+      // Step 1: reasoning + 2 parallel tool calls (read_file + aliased ext_exec)
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "resp_1", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "rs_1", type: "reasoning", summary: [] } }],
+        ["response.reasoning_summary_part.added", { type: "response.reasoning_summary_part.added", item_id: "rs_1", output_index: 0, summary_index: 0, part: { type: "summary_text", text: "" } }],
+        ["response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", item_id: "rs_1", output_index: 0, summary_index: 0, delta: "Need file and shell." }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "rs_1", type: "reasoning", summary: [{ type: "summary_text", text: "Need file and shell." }] } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 1, item: { id: "fc_1", type: "function_call", call_id: "call_read", name: "read_file", arguments: '{"path":"a.txt"}' } }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 1, item: { id: "fc_1", type: "function_call", call_id: "call_read", name: "read_file", arguments: '{"path":"a.txt"}' } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 2, item: { id: "fc_2", type: "function_call", call_id: "call_exec", name: "ext_exec", arguments: '{"cmd":"uname"}' } }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 2, item: { id: "fc_2", type: "function_call", call_id: "call_exec", name: "ext_exec", arguments: '{"cmd":"uname"}' } }],
+        ["response.completed", { type: "response.completed", response: { id: "resp_1", status: "completed", usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 20 }, output_tokens: 30, output_tokens_details: { reasoning_tokens: 10 }, total_tokens: 130 } } }],
+      ])
+    } else if (n === 2) {
+      // Step 2: resumed parked turn -> final text
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "resp_2", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "Done: " }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "hello on Linux." }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", content: [{ type: "output_text", text: "Done: hello on Linux." }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "resp_2", status: "completed", usage: { input_tokens: 150, input_tokens_details: { cached_tokens: 90 }, output_tokens: 12, total_tokens: 162 } } }],
+      ])
+    } else {
+      // Step 3: live continuation on same thread!
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "resp_3", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "msg_2", type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_2", output_index: 0, content_index: 0, delta: "Continued on live thread!" }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "msg_2", type: "message", role: "assistant", content: [{ type: "output_text", text: "Continued on live thread!" }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "resp_3", status: "completed", usage: { input_tokens: 170, input_tokens_details: { cached_tokens: 140 }, output_tokens: 8, total_tokens: 178 } } }],
+      ])
+    }
+  })
+
+  const home = makeTempHome(mock.port)
+  const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+
+  const tools = [
+    { type: "function", function: { name: "read_file", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+    { type: "function", function: { name: "exec", description: "Run shell command", parameters: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] } } },
+  ]
+
+  try {
+    // Request 1: streaming with tools -> returns reasoning + 2 parallel tool calls and parks turn
+    const res1 = await runtime.handleChatCompletion(
+      {
+        model: "codex-tui/gpt-6.3-astra",
+        stream: true,
+        reasoning_effort: "high",
+        tools,
+        messages: [
+          { role: "system", content: "You are omp assistant." },
+          { role: "user", content: "Inspect a.txt and uname" },
+        ],
+      },
+      { sessionKey: "sess-e2e-1" },
+    )
+    assert.equal(res1.status, 200)
+    const chunks1 = await readSse(res1)
+    const reasoning1 = chunks1.map((c) => c.choices?.[0]?.delta?.reasoning_content || "").join("")
+    assert.equal(reasoning1, "Need file and shell.")
+
+    const toolCalls1 = chunks1.flatMap((c) => c.choices?.[0]?.delta?.tool_calls || [])
+    assert.equal(toolCalls1.length, 2)
+    assert.equal(toolCalls1[0].id, "call_read")
+    assert.equal(toolCalls1[0].function.name, "read_file")
+    assert.equal(toolCalls1[1].id, "call_exec")
+    // Verify reserved tool name `exec` was transparently restored back from `ext_exec`!
+    assert.equal(toolCalls1[1].function.name, "exec")
+    assert.equal(chunks1.at(-1).choices[0].finish_reason, "tool_calls")
+    assert.equal(chunks1.at(-1).usage.prompt_tokens_details.cached_tokens, 20)
+    assert.equal(runtime.parkedTurns.size, 1)
+
+    // Verify upstream Req 1 had ONLY our 2 dynamic tools (zero built-in Codex tools!)
+    const upTools = mock.captured[0].body.input[0].tools[0].tools.map((t) => t.name)
+    assert.deepEqual(upTools, ["read_file", "ext_exec"])
+
+    // Request 2: return both tool results -> resumes parked turn on SAME thread!
+    const historyAfterTools = [
+      { role: "system", content: "You are omp assistant." },
+      { role: "user", content: "Inspect a.txt and uname" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: toolCalls1.map(({ id, type, function: fn }) => ({ id, type, function: fn })),
+      },
+      { role: "tool", tool_call_id: "call_read", content: "hello" },
+      { role: "tool", tool_call_id: "call_exec", content: "Linux" },
+    ]
+    const res2 = await runtime.handleChatCompletion(
+      {
+        model: "codex-tui/gpt-6.3-astra",
+        stream: true,
+        reasoning_effort: "high",
+        tools,
+        messages: historyAfterTools,
+      },
+      { sessionKey: "sess-e2e-1" },
+    )
+    assert.equal(res2.status, 200)
+    const chunks2 = await readSse(res2)
+    const text2 = chunks2.map((c) => c.choices?.[0]?.delta?.content || "").join("")
+    assert.equal(text2, "Done: hello on Linux.")
+    assert.equal(chunks2.at(-1).choices[0].finish_reason, "stop")
+    assert.equal(runtime.parkedTurns.size, 0)
+    assert.equal(runtime.threads.size, 1)
+    assert.equal(mock.captured[0].body.prompt_cache_key, mock.captured[1].body.prompt_cache_key)
+
+    // Request 3: next user turn -> continues live thread directly (same prompt_cache_key / threadId!)
+    const res3 = await runtime.handleChatCompletion(
+      {
+        model: "codex-tui/gpt-6.3-astra",
+        stream: false,
+        tools,
+        messages: [
+          ...historyAfterTools,
+          { role: "assistant", content: "Done: hello on Linux." },
+          { role: "user", content: "Follow up question" },
+        ],
+      },
+      { sessionKey: "sess-e2e-1" },
+    )
+    assert.equal(res3.status, 200)
+    const json3 = await res3.json()
+    assert.equal(json3.choices[0].message.content, "Continued on live thread!")
+    assert.equal(mock.captured[2].body.prompt_cache_key, mock.captured[0].body.prompt_cache_key)
+    assert.equal(runtime.threads.size, 1)
+  } finally {
+    await runtime.close()
+    await mock.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("E2E: cold-start history replay with thread/inject_items + zero-tool plain chat + AbortSignal", { skip: !hasCodex }, async () => {
+  const mock = await startMockUpstream((req, res, n) => {
+    if (n === 1) {
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r1", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "m1", type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "m1", output_index: 0, content_index: 0, delta: "Plain OK" }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "m1", type: "message", role: "assistant", content: [{ type: "output_text", text: "Plain OK" }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "r1", status: "completed", usage: { input_tokens: 40, output_tokens: 5, total_tokens: 45 } } }],
+      ])
+    } else if (n === 2) {
+      // Hold open so AbortSignal interrupts cleanly
+      res.writeHead(200, { "Content-Type": "text/event-stream" })
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r2", status: "in_progress" } })}\n\n`)
+      const t = setTimeout(() => {
+        try { res.end() } catch {}
+      }, 5000)
+      req.headers && res.on("close", () => clearTimeout(t))
+    } else {
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r3", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "m3", type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "m3", output_index: 0, content_index: 0, delta: "Recovered after abort" }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "m3", type: "message", role: "assistant", content: [{ type: "output_text", text: "Recovered after abort" }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "r3", status: "completed", usage: { input_tokens: 30, output_tokens: 6, total_tokens: 36 } } }],
+      ])
+    }
+  })
+
+  const home = makeTempHome(mock.port)
+  const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+
+  try {
+    // 1. Cold-start multi-turn replay with ZERO tools (isolatedDynamicTools + dynamicTools: [])
+    const res1 = await runtime.handleChatCompletion({
+      model: "gpt-6.3-astra",
+      stream: false,
+      messages: [
+        { role: "system", content: "You are pi." },
+        { role: "user", content: "First question" },
+        { role: "assistant", content: "First answer" },
+        { role: "user", content: "Second question" },
+      ],
+    })
+    assert.equal(res1.status, 200)
+    const j1 = await res1.json()
+    assert.equal(j1.choices[0].message.content, "Plain OK")
+    // Verify injected history appeared in upstream request
+    const inputTexts = JSON.stringify(mock.captured[0].body.input)
+    assert.ok(inputTexts.includes("First question"))
+    assert.ok(inputTexts.includes("First answer"))
+    assert.ok(inputTexts.includes("Second question"))
+
+    // 2. Abort mid-turn -> daemon stays alive and handles next request!
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 250)
+    await assert.rejects(
+      () =>
+        runtime.handleChatCompletion(
+          {
+            model: "gpt-6.3-astra",
+            stream: false,
+            messages: [{ role: "user", content: "Slow turn" }],
+          },
+          { signal: ac.signal },
+        ),
+      (err) => err.status === 499,
+    )
+
+    // 3. Subsequent request succeeds on same daemon
+    const res3 = await runtime.handleChatCompletion({
+      model: "gpt-6.3-astra",
+      stream: false,
+      messages: [{ role: "user", content: "After abort" }],
+    })
+    assert.equal(res3.status, 200)
+    const j3 = await res3.json()
+    assert.equal(j3.choices[0].message.content, "Recovered after abort")
+  } finally {
+    await runtime.close()
+    await mock.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("E2E: fast upstream 429 and 400 before first delta reject with proper HTTP status codes", { skip: !hasCodex }, async () => {
+  let mode = 429
+  const mock = await startMockUpstream((_req, res) => {
+    if (mode === 429) {
+      res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "45" })
+      res.end(JSON.stringify({ error: { message: "Rate limit exceeded, try again in 45s", type: "rate_limit_error" } }))
+    } else {
+      res.writeHead(400, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ error: { message: "Invalid request payload", type: "invalid_request_error" } }))
+    }
+  })
+
+  const home = makeTempHome(mock.port)
+  fs.appendFileSync(path.join(home, "config.toml"), "\n[analytics]\nenabled = false\n")
+  const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+
+  try {
+    mode = 429
+    await assert.rejects(
+      () =>
+        runtime.handleChatCompletion({
+          model: "gpt-6.3-astra",
+          stream: true,
+          messages: [{ role: "user", content: "Trigger 429" }],
+        }),
+      (err) => err.status === 429 && err.errorType === "rate_limit_error",
+    )
+
+    mode = 400
+    await assert.rejects(
+      () =>
+        runtime.handleChatCompletion({
+          model: "gpt-6.3-astra",
+          stream: true,
+          messages: [{ role: "user", content: "Trigger 400" }],
+        }),
+      (err) => err.status === 400 && err.errorType === "invalid_request_error",
+    )
+  } finally {
+    await runtime.close()
+    await mock.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})

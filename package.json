@@ -1,0 +1,41 @@
+{
+  "name": "opencode-codex-tui-auth",
+  "version": "0.1.0",
+  "description": "Magpie / OpenCode model provider plugin that runs ChatGPT Codex models through the official `codex app-server` binary with isolated per-account CODEX_HOME, native dynamic tool callbacks, streaming reasoning, and quota reporting.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "codex",
+    "codex-tui",
+    "chatgpt"
+  ],
+  "author": "Boomboomdunce",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check index.mjs opencode.mjs opencode2.mjs lib/*.mjs test/*.mjs"
+  },
+  "magpie": {
+    "name": "Codex (codex TUI)",
+    "maxConcurrency": 3,
+    "icon": "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2310a37f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='4' width='18' height='16' rx='3'/><polyline points='7 9 10 12 7 15'/><line x1='12' y1='15' x2='17' y2='15'/></svg>"
+  }
+}

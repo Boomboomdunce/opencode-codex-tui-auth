@@ -1,0 +1,228 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { classifyUpstreamError } from "../lib/pool.mjs"
+import {
+  extractInstructions,
+  extractReasoningEffort,
+  extractReasoningSummary,
+  extractToolResultPayload,
+  formatChatCompletion,
+  formatOpenAIUsage,
+  formatSseChunk,
+  isPrefixMatch,
+  messageDigests,
+  messagesToInjectItems,
+  messageToTurnInputs,
+  normalizeDynamicTools,
+  normalizeModelId,
+  sanitizeSchema,
+} from "../lib/translate.mjs"
+
+test("normalizeModelId strips provider prefix and defaults cleanly", () => {
+  assert.equal(normalizeModelId("codex-tui/gpt-6.3-astra"), "gpt-6.3-astra")
+  assert.equal(normalizeModelId("codex/gpt-6.2-sol"), "gpt-6.2-sol")
+  assert.equal(normalizeModelId("gpt-6.1-sol"), "gpt-6.1-sol")
+  assert.equal(normalizeModelId(""), "gpt-6.3-astra")
+})
+
+test("extractReasoningEffort and extractReasoningSummary support all Codex 0.180+ efforts", () => {
+  assert.equal(extractReasoningEffort({ reasoning_effort: "high" }), "high")
+  assert.equal(extractReasoningEffort({ reasoningEffort: "xhigh" }), "xhigh")
+  assert.equal(extractReasoningEffort({ reasoning: { effort: "low" } }), "low")
+  assert.equal(extractReasoningEffort({ reasoning_effort: "max" }), "max")
+  assert.equal(extractReasoningEffort({ reasoning_effort: "ultra" }), "ultra")
+  assert.equal(extractReasoningEffort({ reasoning_effort: "persistent" }), "persistent")
+  assert.equal(extractReasoningEffort({ reasoning_effort: "bogus" }), null)
+
+  assert.equal(extractReasoningSummary({}, "high"), "auto")
+  assert.equal(extractReasoningSummary({}, "none"), null)
+  assert.equal(extractReasoningSummary({ reasoning: { summary: "concise" } }, "high"), "concise")
+  assert.equal(extractReasoningSummary({ reasoning_summary: "none" }, "high"), "none")
+})
+
+test("extractInstructions separates system/developer prompts and preserves conversation", () => {
+  const res = extractInstructions([
+    { role: "system", content: "You are omp." },
+    { role: "developer", content: "Be terse." },
+    { role: "user", content: "Hello" },
+    { role: "assistant", content: "Hi" },
+  ])
+  assert.equal(res.baseInstructions, "You are omp.")
+  assert.equal(res.developerInstructions, "Be terse.")
+  assert.equal(res.convo.length, 2)
+  assert.equal(res.convo[0].role, "user")
+
+  const noSys = extractInstructions([{ role: "user", content: "Ping" }])
+  assert.equal(noSys.baseInstructions, "You are a helpful assistant.")
+  assert.equal(noSys.developerInstructions, "")
+})
+
+test("sanitizeSchema converts oneOf to anyOf and guarantees root object", () => {
+  const cleaned = sanitizeSchema({
+    $schema: "http://json-schema.org/draft-07/schema#",
+    properties: {
+      value: {
+        oneOf: [{ type: "string" }, { type: "number" }],
+      },
+    },
+  })
+  assert.equal(cleaned.$schema, undefined)
+  assert.equal(cleaned.type, "object")
+  assert.equal(cleaned.properties.value.oneOf, undefined)
+  assert.equal(cleaned.properties.value.anyOf.length, 2)
+})
+
+test("normalizeDynamicTools aliases reserved Codex names and maps back cleanly", () => {
+  const spec = normalizeDynamicTools([
+    {
+      type: "function",
+      function: {
+        name: "exec",
+        description: "Run shell",
+        parameters: { type: "object", properties: { cmd: { type: "string" } } },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "read_file",
+        description: "Read file",
+        parameters: { type: "object", properties: { path: { type: "string" } } },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "wait",
+        description: "Wait for jobs",
+        parameters: { type: "object", properties: {} },
+      },
+    },
+  ])
+
+  assert.equal(spec.dynamicTools.length, 3)
+  assert.equal(spec.toUpstream.get("exec"), "ext_exec")
+  assert.equal(spec.toClient.get("ext_exec"), "exec")
+  assert.equal(spec.toUpstream.get("read_file"), "read_file")
+  assert.equal(spec.toUpstream.get("wait"), "ext_wait")
+  assert.equal(spec.toClient.get("ext_wait"), "wait")
+})
+
+test("messagesToInjectItems preserves multimodal user inputs, aliased tool calls, and tool outputs", () => {
+  const spec = normalizeDynamicTools([
+    { type: "function", function: { name: "exec", description: "run", parameters: { type: "object", properties: {} } } },
+  ])
+  const items = messagesToInjectItems(
+    [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Check screenshot" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+        ],
+      },
+      {
+        role: "assistant",
+        content: "Running check",
+        tool_calls: [{ id: "call_1", type: "function", function: { name: "exec", arguments: '{"cmd":"ls"}' } }],
+      },
+      { role: "tool", tool_call_id: "call_1", content: "file1.txt" },
+      { role: "assistant", content: "Done" },
+    ],
+    spec.toUpstream,
+  )
+
+  assert.equal(items.length, 5)
+  assert.equal(items[0].type, "message")
+  assert.equal(items[0].content[1].type, "input_image")
+  assert.equal(items[1].type, "message")
+  assert.equal(items[1].role, "assistant")
+  assert.equal(items[2].type, "function_call")
+  assert.equal(items[2].name, "ext_exec")
+  assert.equal(items[3].type, "function_call_output")
+  assert.equal(items[3].call_id, "call_1")
+  assert.equal(items[4].type, "message")
+})
+
+test("messageToTurnInputs and extractToolResultPayload handle text + image content", () => {
+  const turnInputs = messageToTurnInputs({
+    role: "user",
+    content: [
+      { type: "text", text: "Look at this" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,BBBB", detail: "high" } },
+    ],
+  })
+  assert.deepEqual(turnInputs, [
+    { type: "text", text: "Look at this" },
+    { type: "image", url: "data:image/png;base64,BBBB", detail: "high" },
+  ])
+
+  const toolRes = extractToolResultPayload({
+    role: "tool",
+    tool_call_id: "c1",
+    content: [
+      { type: "text", text: "screenshot ready" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,CCCC" } },
+    ],
+  })
+  assert.equal(toolRes.success, true)
+  assert.deepEqual(toolRes.contentItems, [
+    { type: "inputText", text: "screenshot ready" },
+    { type: "inputImage", imageUrl: "data:image/png;base64,CCCC" },
+  ])
+})
+
+test("prefix digests and OpenAI usage/SSE/completion formatters work accurately", () => {
+  const m1 = [
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hello" },
+  ]
+  const m2 = [...m1, { role: "user", content: "next" }]
+  assert.equal(isPrefixMatch(messageDigests(m1), messageDigests(m2)), true)
+  assert.equal(isPrefixMatch(messageDigests(m2), messageDigests(m1)), false)
+
+  const usage = formatOpenAIUsage({
+    inputTokens: 120,
+    cachedInputTokens: 40,
+    outputTokens: 30,
+    reasoningOutputTokens: 12,
+    totalTokens: 150,
+  })
+  assert.deepEqual(usage, {
+    prompt_tokens: 120,
+    completion_tokens: 30,
+    total_tokens: 150,
+    prompt_tokens_details: { cached_tokens: 40 },
+    completion_tokens_details: { reasoning_tokens: 12 },
+  })
+
+  const chunk = formatSseChunk({ id: "c1", created: 100, model: "gpt-6.3-astra", delta: { content: "ok" } })
+  assert.ok(chunk.startsWith("data: "))
+  assert.ok(chunk.endsWith("\n\n"))
+
+  const comp = formatChatCompletion({
+    id: "c1",
+    created: 100,
+    model: "gpt-6.3-astra",
+    content: "ok",
+    reasoningContent: "thought",
+    toolCalls: null,
+    finishReason: "stop",
+    usage,
+  })
+  assert.equal(comp.choices[0].message.reasoning_content, "thought")
+  assert.equal(comp.choices[0].finish_reason, "stop")
+})
+
+test("classifyUpstreamError maps 429 (with reset), 401, and 400 properly", () => {
+  const e429 = classifyUpstreamError({ message: "Rate limit exceeded, try again in 1m 30s", codexErrorInfo: "usageLimitExceeded" })
+  assert.equal(e429.status, 429)
+  assert.equal(e429.headers["Retry-After"], "90")
+  assert.deepEqual(e429.code, { resets_in_seconds: 90 })
+
+  const e401 = classifyUpstreamError({ message: "Unauthorized sign-in revoked", codexErrorInfo: "unauthorized" })
+  assert.equal(e401.status, 401)
+
+  const e400 = classifyUpstreamError({ message: "context_length_exceeded", codexErrorInfo: "contextWindowExceeded" })
+  assert.equal(e400.status, 400)
+})
