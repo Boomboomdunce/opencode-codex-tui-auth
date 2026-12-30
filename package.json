@@ -13,6 +13,7 @@
     "opencode2.mjs",
     "lib/",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE"
   ],
   "keywords": [
@@ -40,6 +41,10 @@
   },
   "magpie": {
     "name": "Codex (codex TUI)",
+    "summary": {
+      "en": "Run ChatGPT Codex models via the official codex app-server with per-account isolated CODEX_HOME, native dynamic tools, prompt cache preservation, and quota tracking.",
+      "zh": "通过官方 codex app-server 引擎驱动 ChatGPT Codex 模型，支持每账号独立隔离、原生动态工具回调、缓存续接与额度查询，供任意客户端通用调用。"
+    },
     "maxConcurrency": 3,
     "icon": "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2310a37f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='4' width='18' height='16' rx='3'/><polyline points='7 9 10 12 7 15'/><line x1='12' y1='15' x2='17' y2='15'/></svg>"
   }
