@@ -45,21 +45,52 @@ test("extractReasoningEffort and extractReasoningSummary support all Codex 0.180
   assert.equal(extractReasoningSummary({ reasoning_summary: "none" }, "high"), "none")
 })
 
-test("extractInstructions separates system/developer prompts and preserves conversation", () => {
+test("extractInstructions puts leading prompts in developerInstructions (avoiding responses-lite duplication) and preserves mid-convo prompts", () => {
   const res = extractInstructions([
     { role: "system", content: "You are omp." },
     { role: "developer", content: "Be terse." },
     { role: "user", content: "Hello" },
     { role: "assistant", content: "Hi" },
   ])
-  assert.equal(res.baseInstructions, "You are omp.")
-  assert.equal(res.developerInstructions, "Be terse.")
+  assert.equal(res.baseInstructions, "")
+  assert.equal(res.developerInstructions, "You are omp.\n\nBe terse.")
   assert.equal(res.convo.length, 2)
   assert.equal(res.convo[0].role, "user")
 
   const noSys = extractInstructions([{ role: "user", content: "Ping" }])
-  assert.equal(noSys.baseInstructions, "You are a helpful assistant.")
-  assert.equal(noSys.developerInstructions, "")
+  assert.equal(noSys.baseInstructions, "")
+  assert.equal(noSys.developerInstructions, "You are a helpful assistant.")
+
+  // Mid-conversation system/developer messages must remain in convo chronologically
+  const mid = extractInstructions([
+    { role: "system", content: "Base sys" },
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "developer", content: "<system-reminder>Mid cue</system-reminder>" },
+    { role: "user", content: "Turn 2" },
+  ])
+  assert.equal(mid.baseInstructions, "")
+  assert.equal(mid.developerInstructions, "Base sys")
+  assert.equal(mid.convo.length, 4)
+  assert.equal(mid.convo[2].role, "developer")
+  const midItems = messagesToInjectItems(mid.convo)
+  assert.equal(midItems[2].role, "developer")
+  assert.equal(midItems[2].content[0].text, "<system-reminder>Mid cue</system-reminder>")
+
+  // Optional CODEX_TUI_BASE_INSTRUCTIONS env override still populates baseInstructions
+  const prev = process.env.CODEX_TUI_BASE_INSTRUCTIONS
+  process.env.CODEX_TUI_BASE_INSTRUCTIONS = "Fixed base"
+  try {
+    const ov = extractInstructions([
+      { role: "system", content: "Client sys" },
+      { role: "user", content: "Hi" },
+    ])
+    assert.equal(ov.baseInstructions, "Fixed base")
+    assert.equal(ov.developerInstructions, "Client sys")
+  } finally {
+    if (prev === undefined) delete process.env.CODEX_TUI_BASE_INSTRUCTIONS
+    else process.env.CODEX_TUI_BASE_INSTRUCTIONS = prev
+  }
 })
 
 test("sanitizeSchema converts oneOf to anyOf and guarantees root object", () => {
@@ -239,13 +270,17 @@ test("messageToTurnInputs and extractToolResultPayload handle text + image conte
     tool_call_id: "c1",
     content: [
       { type: "text", text: "screenshot ready" },
+      { type: "output_text", text: "extra line" },
       { type: "image_url", image_url: { url: "data:image/png;base64,CCCC" } },
+      { type: "image_url", image_url: { url: "https://example.com/remote.png" } },
     ],
   })
   assert.equal(toolRes.success, true)
   assert.deepEqual(toolRes.contentItems, [
     { type: "inputText", text: "screenshot ready" },
+    { type: "inputText", text: "extra line" },
     { type: "inputImage", imageUrl: "data:image/png;base64,CCCC" },
+    { type: "inputText", text: "[image: https://example.com/remote.png]" },
   ])
 })
 
@@ -254,6 +289,15 @@ test("prefix digests and OpenAI usage/SSE/completion formatters work accurately"
     { role: "user", content: "hi" },
     { role: "assistant", content: "hello" },
   ]
+  const m1Arr = [
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+    { role: "assistant", content: [{ type: "text", text: "hello" }] },
+  ]
+  assert.deepEqual(messageDigests(m1), messageDigests(m1Arr))
+  assert.deepEqual(
+    messageDigests([{ role: "tool", tool_call_id: "c1", content: "ok" }]),
+    messageDigests([{ role: "tool", tool_call_id: "c1", content: [{ type: "text", text: "ok" }] }]),
+  )
   const m2 = [...m1, { role: "user", content: "next" }]
   assert.equal(isPrefixMatch(messageDigests(m1), messageDigests(m2)), true)
   assert.equal(isPrefixMatch(messageDigests(m2), messageDigests(m1)), false)
@@ -311,6 +355,7 @@ test("classifyUpstreamError maps 429 (with reset), 401, 400, 529, and 503 proper
   const e400 = classifyUpstreamError({ message: "context_length_exceeded", codexErrorInfo: "contextWindowExceeded" })
   assert.equal(e400.status, 400)
   assert.equal(e400.headers["x-should-retry"], "false")
+  assert.deepEqual(e400.code, { code: "context_length_exceeded" })
 })
 
 test("readCodexModelsCacheMeta reads context_window from codex models_cache.json", () => {

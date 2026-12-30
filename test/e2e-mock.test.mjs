@@ -185,6 +185,11 @@ test("E2E: streaming text + reasoning + parallel dynamic tools (including reserv
     // Verify upstream Req 1 had ONLY our 2 dynamic tools (zero built-in Codex tools!)
     const upTools = mock.captured[0].body.input[0].tools[0].tools.map((t) => t.name)
     assert.deepEqual(upTools, ["read_file", "ext_exec"])
+    // Verify client system prompt was NOT duplicated in responses-lite input[]
+    const sysMatches = mock.captured[0].body.input.filter(
+      (it) => it.type === "message" && it.role === "developer" && JSON.stringify(it).includes("You are omp assistant."),
+    )
+    assert.equal(sysMatches.length, 1, "system prompt must appear exactly once upstream")
 
     // Request 2: return both tool results -> resumes parked turn on SAME thread!
     const historyAfterTools = [
@@ -542,6 +547,210 @@ test("E2E: mcp__* reserved prefix tools (e.g. mcp__cua_repl__js) and >128-char n
     assert.equal(r2.status, 200)
     assert.equal(j2.choices[0].message.content, "Result is 2")
     assert.equal(mock.captured[0].body.prompt_cache_key, mock.captured[1].body.prompt_cache_key)
+  } finally {
+    await runtime.close()
+    await mock.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("E2E: delayed parallel tool calls (>200ms apart) wait for rawResponse/completed with exact distinct usage per turn", { skip: !hasCodex }, async () => {
+  const mock = await startMockUpstream((_req, res, n) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" })
+    if (n === 1) {
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r_d1", status: "in_progress" } })}\n\n`)
+      res.write(`event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { id: "fc_a", type: "function_call", call_id: "call_delay_a", name: "tool_a", arguments: '{"k":"a"}' } })}\n\n`)
+      res.write(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { id: "fc_a", type: "function_call", call_id: "call_delay_a", name: "tool_a", arguments: '{"k":"a"}' } })}\n\n`)
+      setTimeout(() => {
+        res.write(`event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 1, item: { id: "fc_b", type: "function_call", call_id: "call_delay_b", name: "tool_b", arguments: '{"k":"b"}' } })}\n\n`)
+        res.write(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 1, item: { id: "fc_b", type: "function_call", call_id: "call_delay_b", name: "tool_b", arguments: '{"k":"b"}' } })}\n\n`)
+      }, 200)
+      setTimeout(() => {
+        res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "r_d1", status: "completed", usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 200 }, output_tokens: 55, total_tokens: 1055 } } })}\n\n`)
+        res.end()
+      }, 360)
+    } else if (n === 2) {
+      // Second consecutive tool-call step with delayed response.completed (>220ms after function_call)
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r_d2", status: "in_progress" } })}\n\n`)
+      res.write(`event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { id: "fc_c", type: "function_call", call_id: "call_delay_c", name: "tool_a", arguments: '{"k":"c"}' } })}\n\n`)
+      res.write(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { id: "fc_c", type: "function_call", call_id: "call_delay_c", name: "tool_a", arguments: '{"k":"c"}' } })}\n\n`)
+      setTimeout(() => {
+        res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "r_d2", status: "completed", usage: { input_tokens: 1400, input_tokens_details: { cached_tokens: 950 }, output_tokens: 77, total_tokens: 1477 } } })}\n\n`)
+        res.end()
+      }, 250)
+    } else {
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r_d3", status: "in_progress" } })}\n\n`)
+      res.write(`event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { id: "m_d3", type: "message", role: "assistant", content: [] } })}\n\n`)
+      res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: "m_d3", output_index: 0, content_index: 0, delta: "All 3 tool calls done" })}\n\n`)
+      res.write(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { id: "m_d3", type: "message", role: "assistant", content: [{ type: "output_text", text: "All 3 tool calls done" }] } })}\n\n`)
+      res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "r_d3", status: "completed", usage: { input_tokens: 1600, input_tokens_details: { cached_tokens: 1350 }, output_tokens: 12, total_tokens: 1612 } } })}\n\n`)
+      res.end()
+    }
+  })
+
+  const home = makeTempHome(mock.port)
+  const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+  const tools = [
+    { type: "function", function: { name: "tool_a", description: "A", parameters: { type: "object", properties: { k: { type: "string" } } } } },
+    { type: "function", function: { name: "tool_b", description: "B", parameters: { type: "object", properties: { k: { type: "string" } } } } },
+  ]
+
+  try {
+    // Turn 1: must wait for BOTH delayed parallel tool calls AND exact Turn 1 usage
+    const r1 = await runtime.handleChatCompletion(
+      { model: "gpt-6.3-astra", stream: false, tools, messages: [{ role: "user", content: "Run A and B" }] },
+      { sessionKey: "sess-delay" },
+    )
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].finish_reason, "tool_calls")
+    assert.equal(j1.choices[0].message.tool_calls.length, 2)
+    assert.deepEqual(
+      j1.choices[0].message.tool_calls.map((t) => t.id),
+      ["call_delay_a", "call_delay_b"],
+    )
+    assert.equal(j1.usage.prompt_tokens, 1000)
+    assert.equal(j1.usage.completion_tokens, 55)
+    assert.equal(j1.usage.prompt_tokens_details.cached_tokens, 200)
+
+    // Turn 2: consecutive tool_calls must report Turn 2 usage (1400/77/950), NEVER stale Turn 1 usage!
+    const h2 = [
+      { role: "user", content: "Run A and B" },
+      j1.choices[0].message,
+      { role: "tool", tool_call_id: "call_delay_a", content: "resA" },
+      { role: "tool", tool_call_id: "call_delay_b", content: "resB" },
+    ]
+    const r2 = await runtime.handleChatCompletion(
+      { model: "gpt-6.3-astra", stream: false, tools, messages: h2 },
+      { sessionKey: "sess-delay" },
+    )
+    const j2 = await r2.json()
+    assert.equal(j2.choices[0].finish_reason, "tool_calls")
+    assert.equal(j2.choices[0].message.tool_calls[0].id, "call_delay_c")
+    assert.equal(j2.usage.prompt_tokens, 1400)
+    assert.equal(j2.usage.completion_tokens, 77)
+    assert.equal(j2.usage.prompt_tokens_details.cached_tokens, 950)
+
+    // Turn 3: final answer
+    const r3 = await runtime.handleChatCompletion(
+      {
+        model: "gpt-6.3-astra",
+        stream: false,
+        tools,
+        messages: [...h2, j2.choices[0].message, { role: "tool", tool_call_id: "call_delay_c", content: "resC" }],
+      },
+      { sessionKey: "sess-delay" },
+    )
+    const j3 = await r3.json()
+    assert.equal(j3.choices[0].message.content, "All 3 tool calls done")
+    assert.equal(mock.captured[0].body.prompt_cache_key, mock.captured[2].body.prompt_cache_key)
+  } finally {
+    await runtime.close()
+    await mock.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("E2E: tool-less side-call preserves parked turn, aliased tool_choice uses upstream name, threads unload via unsubscribe, and idle daemon exits", { skip: !hasCodex }, async () => {
+  const mock = await startMockUpstream((_req, res, n) => {
+    if (n === 1) {
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r_p1", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "fc_p1", type: "function_call", call_id: "call_park_1", name: "ext_mcp__cua_repl__js", arguments: '{"code":"42"}' } }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "fc_p1", type: "function_call", call_id: "call_park_1", name: "ext_mcp__cua_repl__js", arguments: '{"code":"42"}' } }],
+        ["response.completed", { type: "response.completed", response: { id: "r_p1", status: "completed", usage: { input_tokens: 70, output_tokens: 10, total_tokens: 80 } } }],
+      ])
+    } else if (n === 2) {
+      // Side-call (e.g. thread_title with same sessionKey, zero tools)
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r_side", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "m_side", type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "m_side", output_index: 0, content_index: 0, delta: "Title: Calc" }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "m_side", type: "message", role: "assistant", content: [{ type: "output_text", text: "Title: Calc" }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "r_side", status: "completed", usage: { input_tokens: 20, output_tokens: 3, total_tokens: 23 } } }],
+      ])
+    } else {
+      // Main parked turn resumes cleanly on same prompt_cache_key!
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r_p2", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "m_p2", type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "m_p2", output_index: 0, content_index: 0, delta: "Main resumed: 42" }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "m_p2", type: "message", role: "assistant", content: [{ type: "output_text", text: "Main resumed: 42" }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "r_p2", status: "completed", usage: { input_tokens: 90, input_tokens_details: { cached_tokens: 70 }, output_tokens: 6, total_tokens: 96 } } }],
+      ])
+    }
+  })
+
+  const home = makeTempHome(mock.port)
+  const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+  const tools = [
+    { type: "function", function: { name: "mcp__cua_repl__js", description: "Run JS", parameters: { type: "object", properties: { code: { type: "string" } } } } },
+  ]
+
+  try {
+    // 1. Main turn with forced aliased tool_choice parks cleanly
+    const r1 = await runtime.handleChatCompletion(
+      {
+        model: "gpt-6.3-astra",
+        stream: false,
+        tools,
+        tool_choice: { type: "function", function: { name: "mcp__cua_repl__js" } },
+        messages: [{ role: "user", content: "Compute 42" }],
+      },
+      { sessionKey: "sess-side" },
+    )
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].message.tool_calls[0].function.name, "mcp__cua_repl__js")
+    // Verify developer instructions referenced the UPSTREAM aliased tool name
+    assert.ok(JSON.stringify(mock.captured[0].body.input).includes("ext_mcp__cua_repl__js"))
+    assert.equal(runtime.parkedTurns.size, 1)
+
+    // 2. Tool-less side-call on the SAME sessionKey must NOT abort the parked turn
+    const rSide = await runtime.handleChatCompletion(
+      {
+        model: "gpt-6.3-astra",
+        stream: false,
+        messages: [{ role: "user", content: "Generate a short title" }],
+      },
+      { sessionKey: "sess-side" },
+    )
+    const jSide = await rSide.json()
+    assert.equal(jSide.choices[0].message.content, "Title: Calc")
+    assert.equal(runtime.parkedTurns.size, 1, "tool-less side-call must not kill parked turn")
+
+    // 3. Main turn resumes its parked turn on the exact same prompt_cache_key
+    const r2 = await runtime.handleChatCompletion(
+      {
+        model: "gpt-6.3-astra",
+        stream: false,
+        tools,
+        tool_choice: { type: "function", function: { name: "mcp__cua_repl__js" } },
+        messages: [
+          { role: "user", content: "Compute 42" },
+          j1.choices[0].message,
+          { role: "tool", tool_call_id: "call_park_1", content: "42" },
+        ],
+      },
+      { sessionKey: "sess-side" },
+    )
+    const j2 = await r2.json()
+    assert.equal(j2.choices[0].message.content, "Main resumed: 42")
+    assert.equal(mock.captured[0].body.prompt_cache_key, mock.captured[2].body.prompt_cache_key)
+
+    // 4. Verify thread unloading via _releaseThread actually unloads from codex app-server (delay=0)
+    const loadedBefore = await runtime.rpc.request("thread/loaded/list", {})
+    assert.ok(loadedBefore.data.length >= 2)
+    for (const tid of [...runtime.threads.keys()]) {
+      runtime._releaseThread(tid)
+    }
+    await new Promise((r) => setTimeout(r, 150))
+    const loadedAfter = await runtime.rpc.request("thread/loaded/list", {})
+    assert.deepEqual(loadedAfter.data, [], "all released threads must be unloaded from codex app-server")
+
+    // 5. Verify ensureStarted({ idleMs }) arms idleTimer and closes unused daemon automatically
+    await runtime.ensureStarted({ idleMs: 120 })
+    assert.equal(runtime.rpc?.alive, true)
+    await new Promise((r) => setTimeout(r, 350))
+    assert.equal(runtime.rpc, null, "idle daemon must exit automatically after idleMs")
   } finally {
     await runtime.close()
     await mock.close()

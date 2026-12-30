@@ -5,7 +5,6 @@ import {
   PROVIDER_ID,
   PROVIDER_NAME,
   readStoredAccountInfo,
-  writeBaselineConfig,
 } from "./lib/account.mjs"
 import {
   CODEX_MANUAL_INSTALL,
@@ -132,7 +131,6 @@ export const CodexTuiPlugin = async ({ client } = {}) => {
         type: "authentication_error",
       })
     }
-    writeBaselineConfig(home)
     const found = await ensureCodex({ signal, allowInstall })
     if (!found.bin) {
       throw new CodexTuiError(503, found.error || "codex-tui: codex CLI is not installed")
