@@ -103,14 +103,44 @@ test("normalizeDynamicTools aliases reserved Codex names and maps back cleanly",
         parameters: { type: "object", properties: {} },
       },
     },
+    {
+      type: "function",
+      function: {
+        name: "mcp__cua_repl__js",
+        description: "Run JS in CUA REPL MCP",
+        parameters: { type: "object", properties: { code: { type: "string" } } },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: `mcp__very_long_server_${"x".repeat(130)}`,
+        description: "Oversized MCP tool name",
+        parameters: { type: "object", properties: {} },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "read_file",
+        description: "Duplicate read_file ignored",
+        parameters: { type: "object", properties: {} },
+      },
+    },
   ])
 
-  assert.equal(spec.dynamicTools.length, 3)
+  assert.equal(spec.dynamicTools.length, 5)
   assert.equal(spec.toUpstream.get("exec"), "ext_exec")
   assert.equal(spec.toClient.get("ext_exec"), "exec")
   assert.equal(spec.toUpstream.get("read_file"), "read_file")
   assert.equal(spec.toUpstream.get("wait"), "ext_wait")
   assert.equal(spec.toClient.get("ext_wait"), "wait")
+  assert.equal(spec.toUpstream.get("mcp__cua_repl__js"), "ext_mcp__cua_repl__js")
+  assert.equal(spec.toClient.get("ext_mcp__cua_repl__js"), "mcp__cua_repl__js")
+  const longOrig = `mcp__very_long_server_${"x".repeat(130)}`
+  const longMapped = spec.toUpstream.get(longOrig)
+  assert.ok(longMapped && longMapped.length <= 128 && /^[A-Za-z0-9_-]+$/.test(longMapped))
+  assert.equal(spec.toClient.get(longMapped), longOrig)
 })
 
 test("messagesToInjectItems preserves multimodal user inputs, aliased tool calls, and tool outputs", () => {

@@ -479,3 +479,72 @@ test("E2E: parked tool turn with trailing user image/reminder uses turn/steer (p
     fs.rmSync(home, { recursive: true, force: true })
   }
 })
+
+test("E2E: mcp__* reserved prefix tools (e.g. mcp__cua_repl__js) and >128-char names alias & round-trip cleanly", { skip: !hasCodex }, async () => {
+  const mock = await startMockUpstream((_req, res, n) => {
+    if (n === 1) {
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r_m1", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "fc_m1", type: "function_call", call_id: "call_mcp_1", name: "ext_mcp__cua_repl__js", arguments: '{"code":"1+1"}' } }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "fc_m1", type: "function_call", call_id: "call_mcp_1", name: "ext_mcp__cua_repl__js", arguments: '{"code":"1+1"}' } }],
+        ["response.completed", { type: "response.completed", response: { id: "r_m1", status: "completed", usage: { input_tokens: 60, output_tokens: 12, total_tokens: 72 } } }],
+      ])
+    } else {
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r_m2", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "m_m2", type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "m_m2", output_index: 0, content_index: 0, delta: "Result is 2" }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "m_m2", type: "message", role: "assistant", content: [{ type: "output_text", text: "Result is 2" }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "r_m2", status: "completed", usage: { input_tokens: 80, output_tokens: 5, total_tokens: 85 } } }],
+      ])
+    }
+  })
+
+  const home = makeTempHome(mock.port)
+  const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+  const longName = `mcp__server_${"z".repeat(130)}`
+  const tools = [
+    { type: "function", function: { name: "mcp__cua_repl__js", description: "Run JS", parameters: { type: "object", properties: { code: { type: "string" } } } } },
+    { type: "function", function: { name: "exec_command", description: "Exec", parameters: { type: "object", properties: { cmd: { type: "string" } } } } },
+    { type: "function", function: { name: longName, description: "Long MCP tool", parameters: { type: "object", properties: {} } } },
+  ]
+
+  try {
+    const r1 = await runtime.handleChatCompletion(
+      {
+        model: "gpt-6.3-astra",
+        stream: false,
+        tools,
+        messages: [{ role: "user", content: "Run 1+1 in mcp__cua_repl__js" }],
+      },
+      { sessionKey: "sess-mcp" },
+    )
+    const j1 = await r1.json()
+    assert.equal(r1.status, 200)
+    assert.equal(j1.choices[0].finish_reason, "tool_calls")
+    // Client sees original un-aliased MCP tool name!
+    assert.equal(j1.choices[0].message.tool_calls[0].function.name, "mcp__cua_repl__js")
+
+    const r2 = await runtime.handleChatCompletion(
+      {
+        model: "gpt-6.3-astra",
+        stream: false,
+        tools,
+        messages: [
+          { role: "user", content: "Run 1+1 in mcp__cua_repl__js" },
+          j1.choices[0].message,
+          { role: "tool", tool_call_id: "call_mcp_1", content: "2" },
+        ],
+      },
+      { sessionKey: "sess-mcp" },
+    )
+    const j2 = await r2.json()
+    assert.equal(r2.status, 200)
+    assert.equal(j2.choices[0].message.content, "Result is 2")
+    assert.equal(mock.captured[0].body.prompt_cache_key, mock.captured[1].body.prompt_cache_key)
+  } finally {
+    await runtime.close()
+    await mock.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
