@@ -26,6 +26,11 @@
   ],
   "author": "Boomboomdunce",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Boomboomdunce/opencode-codex-tui-auth.git"
+  },
+  "homepage": "https://github.com/Boomboomdunce/opencode-codex-tui-auth#readme",
   "engines": {
     "node": ">=22.0.0"
   },

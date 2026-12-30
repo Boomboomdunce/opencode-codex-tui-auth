@@ -22,7 +22,7 @@ Magpie / OpenCode provider plugin that runs ChatGPT Codex models through the off
 ```bash
 magpie plugin add /path/to/opencode-codex-tui-auth
 # or from GitHub:
-magpie plugin add github:<owner>/opencode-codex-tui-auth
+magpie plugin add github:Boomboomdunce/opencode-codex-tui-auth
 ```
 
 Add an account under **Providers → Add → Codex (codex TUI)**, then pick `codex-tui/<model>` from any agent.

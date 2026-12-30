@@ -27,7 +27,7 @@ Magpie / OpenCode 供应商插件：通过官方 `codex app-server`（Codex TUI 
 ```bash
 magpie plugin add /path/to/opencode-codex-tui-auth
 # 或从 GitHub 安装：
-magpie plugin add github:<owner>/opencode-codex-tui-auth
+magpie plugin add github:Boomboomdunce/opencode-codex-tui-auth
 ```
 
 安装后在 **供应商 → 添加 → Codex (codex TUI)** 中完成登录，即可在 omp / pi / Claude Code / OpenCode 等任意客户端选用 `codex-tui/<model>`。
