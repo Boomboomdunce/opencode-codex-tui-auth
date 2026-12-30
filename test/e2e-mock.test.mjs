@@ -372,3 +372,110 @@ test("E2E: fast upstream 429 and 400 before first delta reject with proper HTTP 
     fs.rmSync(home, { recursive: true, force: true })
   }
 })
+
+test("E2E: parked tool turn with trailing user image/reminder uses turn/steer (preserves prompt_cache_key) and tool_choice=none strips tools", { skip: !hasCodex }, async () => {
+  const mock = await startMockUpstream((_req, res, n) => {
+    if (n === 1) {
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r_s1", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "fc_s1", type: "function_call", call_id: "call_img_read", name: "read", arguments: '{"path":"swatch.png"}' } }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "fc_s1", type: "function_call", call_id: "call_img_read", name: "read", arguments: '{"path":"swatch.png"}' } }],
+        ["response.completed", { type: "response.completed", response: { id: "r_s1", status: "completed", usage: { input_tokens: 100, output_tokens: 15, total_tokens: 115 } } }],
+      ])
+    } else if (n === 2) {
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r_s2", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "m_s2", type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "m_s2", output_index: 0, content_index: 0, delta: "Steered Green OK" }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "m_s2", type: "message", role: "assistant", content: [{ type: "output_text", text: "Steered Green OK" }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "r_s2", status: "completed", usage: { input_tokens: 140, input_tokens_details: { cached_tokens: 100 }, output_tokens: 8, total_tokens: 148 } } }],
+      ])
+    } else {
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: "r_s3", status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "m_s3", type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: "m_s3", output_index: 0, content_index: 0, delta: "No tools sent" }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "m_s3", type: "message", role: "assistant", content: [{ type: "output_text", text: "No tools sent" }] } }],
+        ["response.completed", { type: "response.completed", response: { id: "r_s3", status: "completed", usage: { input_tokens: 40, output_tokens: 5, total_tokens: 45 } } }],
+      ])
+    }
+  })
+
+  const home = makeTempHome(mock.port)
+  const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+  const tools = [
+    {
+      type: "function",
+      function: { name: "read", description: "Read file or image", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+    },
+  ]
+
+  try {
+    const r1 = await runtime.handleChatCompletion(
+      {
+        model: "gpt-6.3-astra",
+        stream: false,
+        tools,
+        messages: [
+          { role: "system", content: "You are omp." },
+          { role: "user", content: "Read swatch.png" },
+        ],
+      },
+      { sessionKey: "sess-steer" },
+    )
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].finish_reason, "tool_calls")
+    assert.equal(runtime.parkedTurns.size, 1)
+
+    // Turn 2: omp-style role:tool placeholder followed by role:user image attachment + reminder
+    const r2 = await runtime.handleChatCompletion(
+      {
+        model: "gpt-6.3-astra",
+        stream: false,
+        tools,
+        messages: [
+          { role: "system", content: "You are omp." },
+          { role: "user", content: "Read swatch.png" },
+          j1.choices[0].message,
+          { role: "tool", tool_call_id: "call_img_read", content: "Read image swatch.png" },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "<system-reminder>Describe the color.</system-reminder>" },
+              { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } },
+            ],
+          },
+        ],
+      },
+      { sessionKey: "sess-steer" },
+    )
+    const j2 = await r2.json()
+    assert.equal(j2.choices[0].message.content, "Steered Green OK")
+    assert.equal(runtime.parkedTurns.size, 0)
+    // Crucial: turn/steer resumed the EXACT SAME thread and prompt_cache_key!
+    assert.equal(mock.captured[0].body.prompt_cache_key, mock.captured[1].body.prompt_cache_key)
+    const req2Inputs = mock.captured[1].body.input
+    const fcoIdx = req2Inputs.findIndex((it) => it.type === "function_call_output" && it.call_id === "call_img_read")
+    const steerIdx = req2Inputs.findIndex((it) => it.type === "message" && it.role === "user" && JSON.stringify(it).includes("Describe the color"))
+    assert.ok(fcoIdx >= 0, "Expected function_call_output in req2")
+    assert.ok(steerIdx > fcoIdx, "Expected steered user image/reminder AFTER function_call_output")
+
+    // Turn 3: tool_choice="none" strips dynamicTools completely upstream
+    const r3 = await runtime.handleChatCompletion({
+      model: "gpt-6.3-astra",
+      stream: false,
+      tools,
+      tool_choice: "none",
+      messages: [{ role: "user", content: "Summarize without tools" }],
+    })
+    const j3 = await r3.json()
+    assert.equal(j3.choices[0].message.content, "No tools sent")
+    const hasAdditionalTools = (mock.captured[2].body.input || []).some((it) => it.type === "additional_tools")
+    assert.equal(hasAdditionalTools, false, "tool_choice=none must not register dynamic tools")
+    assert.equal(mock.captured[2].body.tools, undefined)
+  } finally {
+    await runtime.close()
+    await mock.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})

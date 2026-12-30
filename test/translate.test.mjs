@@ -1,7 +1,12 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import test from "node:test"
+import { readCodexModelsCacheMeta } from "../lib/models.mjs"
 import { classifyUpstreamError } from "../lib/pool.mjs"
 import {
+  applyToolChoice,
   extractInstructions,
   extractReasoningEffort,
   extractReasoningSummary,
@@ -127,12 +132,20 @@ test("messagesToInjectItems preserves multimodal user inputs, aliased tool calls
         tool_calls: [{ id: "call_1", type: "function", function: { name: "exec", arguments: '{"cmd":"ls"}' } }],
       },
       { role: "tool", tool_call_id: "call_1", content: "file1.txt" },
+      {
+        role: "tool",
+        tool_call_id: "call_2",
+        content: [
+          { type: "text", text: "img output" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,DDDD" } },
+        ],
+      },
       { role: "assistant", content: "Done" },
     ],
     spec.toUpstream,
   )
 
-  assert.equal(items.length, 5)
+  assert.equal(items.length, 6)
   assert.equal(items[0].type, "message")
   assert.equal(items[0].content[1].type, "input_image")
   assert.equal(items[1].type, "message")
@@ -141,7 +154,41 @@ test("messagesToInjectItems preserves multimodal user inputs, aliased tool calls
   assert.equal(items[2].name, "ext_exec")
   assert.equal(items[3].type, "function_call_output")
   assert.equal(items[3].call_id, "call_1")
-  assert.equal(items[4].type, "message")
+  assert.equal(items[3].output, "file1.txt")
+  assert.equal(items[4].type, "function_call_output")
+  assert.equal(items[4].call_id, "call_2")
+  assert.deepEqual(items[4].output, [
+    { type: "input_text", text: "img output" },
+    { type: "input_image", image_url: "data:image/png;base64,DDDD" },
+  ])
+  assert.equal(items[5].type, "message")
+})
+
+test("applyToolChoice handles none, required, specific function, and auto", () => {
+  const tools = [
+    { type: "function", function: { name: "read", parameters: { type: "object", properties: {} } } },
+    { type: "function", function: { name: "grep", parameters: { type: "object", properties: {} } } },
+  ]
+  const none = applyToolChoice(tools, "none")
+  assert.equal(none.mode, "none")
+  assert.deepEqual(none.tools, [])
+  assert.equal(none.hint, "")
+
+  const req = applyToolChoice(tools, "required")
+  assert.equal(req.mode, "required")
+  assert.equal(req.tools.length, 2)
+  assert.ok(req.hint.includes("at least one"))
+
+  const fn = applyToolChoice(tools, { type: "function", function: { name: "grep" } })
+  assert.equal(fn.mode, "function")
+  assert.equal(fn.tools.length, 1)
+  assert.equal(fn.tools[0].function.name, "grep")
+  assert.ok(fn.hint.includes("grep"))
+
+  const auto = applyToolChoice(tools, "auto")
+  assert.equal(auto.mode, "auto")
+  assert.equal(auto.tools.length, 2)
+  assert.equal(auto.hint, "")
 })
 
 test("messageToTurnInputs and extractToolResultPayload handle text + image content", () => {
@@ -214,15 +261,44 @@ test("prefix digests and OpenAI usage/SSE/completion formatters work accurately"
   assert.equal(comp.choices[0].finish_reason, "stop")
 })
 
-test("classifyUpstreamError maps 429 (with reset), 401, and 400 properly", () => {
+test("classifyUpstreamError maps 429 (with reset), 401, 400, 529, and 503 properly", () => {
   const e429 = classifyUpstreamError({ message: "Rate limit exceeded, try again in 1m 30s", codexErrorInfo: "usageLimitExceeded" })
   assert.equal(e429.status, 429)
   assert.equal(e429.headers["Retry-After"], "90")
   assert.deepEqual(e429.code, { resets_in_seconds: 90 })
+
+  const e529 = classifyUpstreamError({ message: "Our servers are currently overloaded", codexErrorInfo: { httpStatusCode: 529 } })
+  assert.equal(e529.status, 529)
+  assert.equal(e529.errorType, "overloaded_error")
+
+  const e503 = classifyUpstreamError({ message: "service_unavailable", codexErrorInfo: { httpStatusCode: 503 } })
+  assert.equal(e503.status, 503)
+  assert.equal(e503.errorType, "service_unavailable")
 
   const e401 = classifyUpstreamError({ message: "Unauthorized sign-in revoked", codexErrorInfo: "unauthorized" })
   assert.equal(e401.status, 401)
 
   const e400 = classifyUpstreamError({ message: "context_length_exceeded", codexErrorInfo: "contextWindowExceeded" })
   assert.equal(e400.status, 400)
+  assert.equal(e400.headers["x-should-retry"], "false")
+})
+
+test("readCodexModelsCacheMeta reads context_window from codex models_cache.json", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-tui-mc-"))
+  try {
+    fs.writeFileSync(
+      path.join(dir, "models_cache.json"),
+      JSON.stringify({
+        models: [
+          { slug: "gpt-6.2-sol", context_window: 500000 },
+          { slug: "gpt-6.3-astra", context_window: 272000 },
+        ],
+      }),
+    )
+    const meta = readCodexModelsCacheMeta(dir)
+    assert.equal(meta.get("gpt-6.2-sol")?.context, 500000)
+    assert.equal(meta.get("gpt-6.3-astra")?.context, 272000)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -1,6 +1,6 @@
 {
   "name": "opencode-codex-tui-auth",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Magpie / OpenCode model provider plugin that runs ChatGPT Codex models through the official `codex app-server` binary with isolated per-account CODEX_HOME, native dynamic tool callbacks, streaming reasoning, and quota reporting.",
   "type": "module",
   "main": "./opencode.mjs",
