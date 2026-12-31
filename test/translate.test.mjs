@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 import { readCodexModelsCacheMeta } from "../lib/models.mjs"
-import { classifyUpstreamError } from "../lib/pool.mjs"
+import { classifyUpstreamError, isPermanentAuthFailure, isTransientAuthRefreshFailure } from "../lib/pool.mjs"
 import {
   applyToolChoice,
   buildMessageRows,
@@ -15,6 +15,8 @@ import {
   formatChatCompletion,
   formatOpenAIUsage,
   formatSseChunk,
+  isClearedShareExceeded,
+  isEphemeralSideCall,
   isPrefixMatch,
   isTolerantPrefixMatch,
   messageDigests,
@@ -24,6 +26,7 @@ import {
   normalizeDynamicTools,
   normalizeModelId,
   sameTextUpToMasking,
+  sanitizeImageDetail,
   sanitizeSchema,
   stripTransientBlocks,
 } from "../lib/translate.mjs"
@@ -451,4 +454,222 @@ test("normalizeCallIds, stripTransientBlocks, sameTextUpToMasking, and tolerant 
     { role: "user", content: "Verify it" },
   ])
   assert.equal(isTolerantPrefixMatch(remStored, editedAsst), false)
+})
+
+test("v0.1.6: bare mcp alias, remote image URL downgrade, detail=low sanitization, and new error classifications", () => {
+  const spec = normalizeDynamicTools([
+    { type: "function", function: { name: "mcp", description: "Generic MCP caller", parameters: { type: "object", properties: {} } } },
+  ])
+  assert.equal(spec.toUpstream.get("mcp"), "ext_mcp")
+  assert.equal(spec.toClient.get("ext_mcp"), "mcp")
+
+  // detail="low" -> "auto"; valid high/original/auto preserved; remote http(s) images downgraded to text
+  assert.equal(sanitizeImageDetail("low"), "auto")
+  assert.equal(sanitizeImageDetail("HIGH"), "high")
+  assert.equal(sanitizeImageDetail("original"), "original")
+  assert.equal(sanitizeImageDetail("unknown"), null)
+
+  const turnInputs = messageToTurnInputs({
+    role: "user",
+    content: [
+      { type: "text", text: "Compare" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,AAAA", detail: "low" } },
+      { type: "image_url", image_url: { url: "https://example.com/pic.png", detail: "high" } },
+    ],
+  })
+  assert.deepEqual(turnInputs, [
+    { type: "text", text: "Compare" },
+    { type: "image", url: "data:image/png;base64,AAAA", detail: "auto" },
+    { type: "text", text: "[image: https://example.com/pic.png]" },
+  ])
+
+  const injected = messagesToInjectItems([
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "User remote" },
+        { type: "image_url", image_url: { url: "https://example.com/u.png" } },
+      ],
+    },
+    {
+      role: "tool",
+      tool_call_id: "c_remote_only",
+      content: [
+        { type: "text", text: "Tool remote" },
+        { type: "image_url", image_url: { url: "http://example.com/t.png" } },
+      ],
+    },
+  ])
+  assert.deepEqual(injected[0].content, [
+    { type: "input_text", text: "User remote" },
+    { type: "input_text", text: "[image: https://example.com/u.png]" },
+  ])
+  assert.equal(injected[1].output, "Tool remote\n[image: http://example.com/t.png]")
+
+  // Transient OAuth refresh failure -> 502 upstream_connection_error (not 401!)
+  const refreshNet = classifyUpstreamError({
+    message: "Failed to refresh token via https://auth.openai.com/oauth/token: 502 Bad Gateway",
+  })
+  assert.equal(refreshNet.status, 502)
+  assert.equal(refreshNet.errorType, "upstream_connection_error")
+  assert.equal(isTransientAuthRefreshFailure("Failed to refresh token: proxyconnect tcp: connection refused"), true)
+  assert.equal(isTransientAuthRefreshFailure("Failed to refresh token: invalid_grant (502)"), false)
+
+  // Permanent auth errors -> 401 with X-Magpie-Sign-In: expired
+  const perm = classifyUpstreamError({
+    message: "Your refresh token was already used (refresh_token_reused). Please log out and sign in again.",
+  })
+  assert.equal(perm.status, 401)
+  assert.equal(perm.headers["X-Magpie-Sign-In"], "expired")
+  assert.equal(isPermanentAuthFailure(perm.message), true)
+
+  // Generic 401 without permanent marker does not force expired header inside classifyUpstreamError
+  const generic401 = classifyUpstreamError({ message: "401 Unauthorized", codexErrorInfo: { httpStatusCode: 401 } })
+  assert.equal(generic401.status, 401)
+  assert.equal(generic401.headers["X-Magpie-Sign-In"], undefined)
+
+  // codex-rs validation errors -> 400 with x-should-retry: false
+  for (const msg of [
+    "input exceeds the maximum length of 1048576 characters",
+    "remote image URLs are not supported",
+    "dynamic tool namespace 'mcp' is reserved",
+    "singleton null input schema is not supported",
+  ]) {
+    const e = classifyUpstreamError({ message: msg })
+    assert.equal(e.status, 400, msg)
+    assert.equal(e.headers["x-should-retry"], "false", msg)
+  }
+})
+
+test("v0.1.6: isEphemeralSideCall detects side calls accurately without false positives", () => {
+  const baseChat = [
+    { role: "user", content: "Fix the retry bug" },
+    { role: "assistant", content: "Fixed in pool.mjs." },
+  ]
+  assert.equal(
+    isEphemeralSideCall({ convo: [...baseChat, { role: "user", content: "Predict the user's next message." }] }),
+    true,
+  )
+  assert.equal(
+    isEphemeralSideCall({
+      convo: [
+        ...baseChat,
+        {
+          role: "user",
+          content:
+            "Do not call any tools and do not continue the task. Write the message the user is most likely to send you next. Reply NO_PREDICTION only if done.",
+        },
+      ],
+    }),
+    true,
+  )
+  assert.equal(
+    isEphemeralSideCall({
+      convo: [...baseChat, { role: "user", content: "<title-request>\nSession UI request, not from the user.\nName this chat." }],
+    }),
+    true,
+  )
+  assert.equal(
+    isEphemeralSideCall({
+      convo: [...baseChat, { role: "user", content: "Describe your most recent action in 3-5 words. Do not use tools." }],
+    }),
+    true,
+  )
+  assert.equal(
+    isEphemeralSideCall({
+      convo: [...baseChat, { role: "user", content: "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff." }],
+    }),
+    true,
+  )
+  assert.equal(
+    isEphemeralSideCall({
+      convo: [...baseChat, { role: "user", content: "Give a suggestion" }],
+      outputSchema: { type: "object", properties: { suggestion: { type: ["string", "null"] } } },
+    }),
+    true,
+  )
+  assert.equal(
+    isEphemeralSideCall({
+      convo: [{ role: "user", content: "hello" }],
+      clientMetadata: { thread_source: "thread_sample" },
+    }),
+    true,
+  )
+  assert.equal(
+    isEphemeralSideCall({
+      developerInstructions: "You are a title function for a coding agent.\nOutput 3 words.",
+      convo: [{ role: "user", content: "Fix bug" }],
+    }),
+    true,
+  )
+
+  // Non-side calls must NOT match
+  assert.equal(
+    isEphemeralSideCall({
+      developerInstructions: "You are omp coding assistant.",
+      convo: [...baseChat, { role: "user", content: "Now run the unit tests please." }],
+    }),
+    false,
+  )
+  assert.equal(
+    isEphemeralSideCall({
+      convo: [...baseChat, { role: "user", content: "Return structured result" }],
+      outputSchema: { type: "object", properties: { answer: { type: "string" }, confidence: { type: "number" } } },
+    }),
+    false,
+  )
+})
+
+test("v0.1.6: Hermes removed-image matching and CLEARED_SHARE 25% cap in isTolerantPrefixMatch", () => {
+  // 1. Hermes removed screenshot line & flat placeholder match stored multimodal tool row
+  const storedImg = buildMessageRows([
+    { role: "user", content: "Inspect screenshot" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "screenshot", arguments: "{}" } }] },
+    {
+      role: "tool",
+      tool_call_id: "c1",
+      content: [
+        { type: "text", text: "Captured 1280x720" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+      ],
+    },
+    { role: "assistant", content: "Looks good." },
+  ])
+  const incomingLineRemoved = buildMessageRows([
+    { role: "user", content: "Inspect screenshot" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "screenshot", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: "Captured 1280x720\n[screenshot removed to save context]" },
+    { role: "assistant", content: "Looks good." },
+    { role: "user", content: "Next step" },
+  ])
+  assert.equal(isTolerantPrefixMatch(storedImg, incomingLineRemoved), true)
+
+  const incomingFlatRemoved = buildMessageRows([
+    { role: "user", content: "Inspect screenshot" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "screenshot", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: "[screenshot removed] image omitted to save tokens" },
+    { role: "assistant", content: "Looks good." },
+    { role: "user", content: "Next step" },
+  ])
+  assert.equal(isTolerantPrefixMatch(storedImg, incomingFlatRemoved), true)
+
+  // 2. CLEARED_SHARE 25% cap: clearing >32KiB and >25% of incoming prompt breaks carry to free context
+  const hugeTool = "x".repeat(60_000)
+  const storedHuge = buildMessageRows([
+    { role: "user", content: "Read huge.log" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c2", type: "function", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c2", content: hugeTool },
+    { role: "assistant", content: "Done." },
+  ])
+  const incomingCleared = buildMessageRows([
+    { role: "user", content: "Read huge.log" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c2", type: "function", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c2", content: "[Superseded by a newer read of this file]" },
+    { role: "assistant", content: "Done." },
+    { role: "user", content: "Continue" },
+  ])
+  assert.equal(isClearedShareExceeded(storedHuge, incomingCleared), true)
+  assert.equal(isTolerantPrefixMatch(storedHuge, incomingCleared), false)
+  // When remaining prompt is large enough (>240KiB) so 60KiB cleared is <= 25%, carry still holds
+  assert.equal(isTolerantPrefixMatch(storedHuge, incomingCleared, { extraChatChars: 300_000 }), true)
 })

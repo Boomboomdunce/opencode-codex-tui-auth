@@ -7,6 +7,7 @@ import pluginDefault, { CodexTuiPlugin, PROVIDER_ID, shutdownPool } from "../ind
 import {
   buildCodexEnv,
   getCodexLogsSize,
+  hardMaxLogDbBytes,
   homeOfAuth,
   maxLogDbBytes,
   parseAuthJson,
@@ -14,8 +15,8 @@ import {
   readStoredAccountInfo,
 } from "../lib/account.mjs"
 import { normalizeModelListResponse, toMagpieModelMap, writeCachedModels } from "../lib/models.mjs"
-import { AccountPool } from "../lib/pool.mjs"
-import { mapRateLimitsResponse } from "../lib/usage.mjs"
+import { AccountPool, AccountRuntime } from "../lib/pool.mjs"
+import { mapRateLimitsResponse, readAccountUsage } from "../lib/usage.mjs"
 import opencode2 from "../opencode2.mjs"
 
 function fakeJwt(payload) {
@@ -358,5 +359,126 @@ test("CodexTuiPlugin queries magpie.proxy('https://chatgpt.com/') inside loader.
     if (prevCodexPath === undefined) delete process.env.CODEX_PATH
     else process.env.CODEX_PATH = prevCodexPath
     fs.rmSync(tmpState, { recursive: true, force: true })
+  }
+})
+
+test("v0.1.6: readAccountUsage distinguishes transient refresh/network failures from permanent revocation", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-tui-usage-err-"))
+  try {
+    fs.writeFileSync(path.join(dir, "auth.json"), makeFakeAuthJson({ email: "renew@example.com", plan: "promax" }))
+    const info = readStoredAccountInfo(dir)
+    assert.equal(info.hasRefreshToken, true)
+
+    const makeFakeRuntime = (errMsg) => ({
+      home: dir,
+      activeSteps: new Set(),
+      parkedTurns: new Map(),
+      busyOps: 0,
+      lastRateLimits: null,
+      lastRateLimitsAt: 0,
+      closed: false,
+      close: async function () {
+        this.closed = true
+      },
+      runOp: async () => {
+        throw new Error(errMsg)
+      },
+    })
+
+    // 1. Transient proxy/502 refresh blip keeps signIn="kept" and recycles idle daemon
+    const rtNet = makeFakeRuntime("Failed to refresh token via auth.openai.com: 502 Bad Gateway")
+    const resNet = await readAccountUsage(rtNet)
+    assert.equal(resNet.signIn, "kept")
+    assert.equal(rtNet.closed, true)
+
+    // 2. Generic 401 while refresh_token is still stored keeps signIn="kept"
+    const rt401 = makeFakeRuntime("HTTP 401 Unauthorized")
+    const res401 = await readAccountUsage(rt401)
+    assert.equal(res401.signIn, "kept")
+
+    // 3. Explicit revocation / refresh_token_reused marks signIn="expired"
+    const rtRevoked = makeFakeRuntime("refresh_token_reused: Your refresh token was already used. Please log out and sign in again.")
+    const resRevoked = await readAccountUsage(rtRevoked)
+    assert.equal(resRevoked.signIn, "expired")
+    assert.equal(rtRevoked.closed, true)
+
+    // 4. Generic 401 when refresh_token is missing marks signIn="expired"
+    const noRefresh = JSON.parse(makeFakeAuthJson({ email: "norefresh@example.com" }))
+    noRefresh.tokens.refresh_token = ""
+    fs.writeFileSync(path.join(dir, "auth.json"), JSON.stringify(noRefresh))
+    assert.equal(readStoredAccountInfo(dir).hasRefreshToken, false)
+    const rtNoRt = makeFakeRuntime("HTTP 401 Unauthorized")
+    const resNoRt = await readAccountUsage(rtNoRt)
+    assert.equal(resNoRt.signIn, "expired")
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("v0.1.6: LONG_THREAD_SLOTS protects long conversations during LRU eviction and hard log cap prunes busy daemon", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-tui-evict-log-"))
+  const prevMaxThreads = process.env.CODEX_TUI_MAX_THREADS
+  const prevInterval = process.env.CODEX_TUI_LOG_CHECK_INTERVAL_MS
+  try {
+    // 1. Verify hardMaxLogDbBytes defaults & overrides
+    assert.equal(hardMaxLogDbBytes({ CODEX_TUI_MAX_LOG_DB_MB: "10" }), 40 * 1024 * 1024)
+    assert.equal(hardMaxLogDbBytes({ CODEX_TUI_MAX_LOG_DB_MB: "10", CODEX_TUI_MAX_LOG_DB_HARD_MB: "25" }), 25 * 1024 * 1024)
+    assert.equal(hardMaxLogDbBytes({ CODEX_TUI_MAX_LOG_DB_MB: "10", CODEX_TUI_MAX_LOG_DB_HARD_MB: "5" }), 10 * 1024 * 1024)
+    assert.equal(hardMaxLogDbBytes({ CODEX_TUI_MAX_LOG_DB_MB: "0" }), 0)
+
+    // 2. Eviction protection: maxThreads=6 reserves 3 long slots; short burst evicts short threads before old long threads
+    process.env.CODEX_TUI_MAX_THREADS = "6"
+    const rt = new AccountRuntime({
+      home: dir,
+      bin: "/usr/bin/codex",
+      env: { ...process.env, CODEX_TUI_MAX_LOG_DB_MB: "1", CODEX_TUI_MAX_LOG_DB_HARD_MB: "1" },
+    })
+    const now = Date.now()
+    for (let i = 1; i <= 2; i++) {
+      rt.threads.set(`long-${i}`, {
+        threadId: `long-${i}`,
+        rows: new Array(8).fill({}),
+        lastUsedAt: now - 10_000 + i * 10,
+      })
+    }
+    for (let i = 1; i <= 6; i++) {
+      rt.threads.set(`short-${i}`, {
+        threadId: `short-${i}`,
+        rows: new Array(2).fill({}),
+        lastUsedAt: now - 5_000 + i * 10,
+      })
+    }
+    rt._evictOldThreads()
+    assert.equal(rt.threads.size, 6)
+    assert.equal(rt.threads.has("long-1"), true, "oldest long thread must be protected by reserved long slots")
+    assert.equal(rt.threads.has("long-2"), true, "second long thread must be protected by reserved long slots")
+    assert.equal(rt.threads.has("short-1"), false, "oldest short thread must be evicted first")
+    assert.equal(rt.threads.has("short-2"), false, "second short thread must be evicted first")
+
+    // 3. Hard log cap recycles daemon and prunes logs_2.sqlite even while warm threads remain (between turns)
+    process.env.CODEX_TUI_LOG_CHECK_INTERVAL_MS = "0"
+    let closedRpc = false
+    rt.rpc = {
+      alive: true,
+      initialized: true,
+      close: async () => {
+        closedRpc = true
+      },
+      request: async () => ({}),
+    }
+    const logPath = path.join(dir, "logs_2.sqlite")
+    fs.writeFileSync(logPath, Buffer.alloc(1.2 * 1024 * 1024, 0x42))
+    rt._checkDrainOrIdle()
+    // Wait for async close + prune
+    await rt.closingPromise
+    assert.equal(closedRpc, true, "hard log cap must trigger daemon close even when warm threads exist")
+    assert.equal(rt.threads.size, 0)
+    assert.equal(fs.existsSync(logPath), false, "logs_2.sqlite must be pruned after daemon exits")
+  } finally {
+    if (prevMaxThreads === undefined) delete process.env.CODEX_TUI_MAX_THREADS
+    else process.env.CODEX_TUI_MAX_THREADS = prevMaxThreads
+    if (prevInterval === undefined) delete process.env.CODEX_TUI_LOG_CHECK_INTERVAL_MS
+    else process.env.CODEX_TUI_LOG_CHECK_INTERVAL_MS = prevInterval
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

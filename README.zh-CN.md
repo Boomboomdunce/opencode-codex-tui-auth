@@ -47,11 +47,14 @@ magpie plugin add /path/to/opencode-codex-tui-auth
 | `CODEX_TUI_BASE_INSTRUCTIONS` | 空 | 若设置，固定作为 `baseInstructions`，客户端 system prompt 归入 `developerInstructions` |
 | `CODEX_TUI_DAEMON_IDLE_MS` | `600000` (10m) | 账号空闲后自动退出常驻 `codex app-server` 的时间 |
 | `CODEX_TUI_PARK_TIMEOUT_MS` | `1800000` (30m) | 等待客户端回传工具结果的最长挂起时间 |
+| `CODEX_TUI_FINAL_GRACE_MS` | `30000` (30s) | 终结型工具（如 `StructuredOutput`）的短挂起回收宽限时间 |
 | `CODEX_TUI_MAX_PARKED` | `32` | 单账号同时挂起等待工具结果的上限（超限 FIFO 淘汰） |
 | `CODEX_TUI_TURN_TIMEOUT_MS` | `900000` (15m) | 单步生成的最长超时时间 |
 | `CODEX_TUI_IDLE_TIMEOUT_MS` | `240000` (4m) | 流式响应无进展停滞超时上限（超时返回 HTTP 504） |
 | `CODEX_TUI_REQUIRE_CALLER` | `0` | 设为 `1` 时要求共享网关提供 `X-Magpie-Caller-Id` |
-| `CODEX_TUI_MAX_LOG_DB_MB` | `16` | 诊断库 `logs_*.sqlite*` 清理阈值（MiB），空闲或重启时自动清理（设为 `0` 关闭） |
+| `CODEX_TUI_MAX_LOG_DB_MB` | `16` | 诊断库 `logs_*.sqlite*` 软清理阈值（MiB），无热线程空闲或重启时自动清理（`0` 关闭） |
+| `CODEX_TUI_MAX_LOG_DB_HARD_MB` | `64`（软阈值的 4 倍） | 诊断库硬水位上限（MiB），即使仍有热线程也会在空闲间隙自动重启回收日志 |
+| `CODEX_TUI_TRACE_CARRY` | `0` | 设为 `1` 时输出线程续接/失配诊断日志到 stderr |
 | `CODEX_TUI_NPM_REGISTRY` | `https://registry.npmjs.org` | 自动下载 `@openai/codex` 时使用的 npm 镜像地址 |
 
 ## 开发与测试

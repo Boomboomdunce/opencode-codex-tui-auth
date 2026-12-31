@@ -25,7 +25,7 @@ import {
   readCachedModels,
   toMagpieModelMap,
 } from "./lib/models.mjs"
-import { AccountPool, CodexTuiError } from "./lib/pool.mjs"
+import { AccountPool, CodexTuiError, isPermanentAuthFailure } from "./lib/pool.mjs"
 import { sha256 } from "./lib/translate.mjs"
 import { readAccountUsage } from "./lib/usage.mjs"
 
@@ -54,7 +54,7 @@ export function shutdownPool() {
   return pool.closeAll()
 }
 
-function jsonErrorResponse(err) {
+function jsonErrorResponse(err, home = null) {
   const status = err instanceof CodexTuiError ? err.status : 502
   const type = err instanceof CodexTuiError ? err.errorType : "codex_tui_error"
   const message = err?.message || String(err)
@@ -63,7 +63,9 @@ function jsonErrorResponse(err) {
     ...(err instanceof CodexTuiError ? err.headers : {}),
   }
   if (status === 401 && !("X-Magpie-Sign-In" in headers)) {
-    headers["X-Magpie-Sign-In"] = "expired"
+    const stored = home ? readStoredAccountInfo(home) : null
+    const expired = isPermanentAuthFailure(message) || !stored?.signedIn || stored.hasRefreshToken === false
+    headers["X-Magpie-Sign-In"] = expired ? "expired" : "kept"
   }
   const extra = err instanceof CodexTuiError && err.code && typeof err.code === "object" ? err.code : {}
   return new Response(
@@ -303,7 +305,7 @@ export const CodexTuiPlugin = async ({ client, magpie } = {}) => {
                 signal: init.signal,
               })
             } catch (err) {
-              return jsonErrorResponse(err)
+              return jsonErrorResponse(err, home)
             }
           },
         }

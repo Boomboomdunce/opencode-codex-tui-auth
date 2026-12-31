@@ -1122,3 +1122,217 @@ test(
     }
   },
 )
+
+test(
+  "E2E v0.1.6: ephemeral side-calls preserve main thread/parked turn, turnTransition unloads cleanly, StructuredOutput uses short grace, remote image+low detail succeed",
+  { skip: !hasCodex },
+  async () => {
+    const mock = await startMockUpstream((_req, res, n) => {
+      const replyText = (id, text) =>
+        writeSse(res, [
+          ["response.created", { type: "response.created", response: { id, status: "in_progress" } }],
+          ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: `m_${id}`, type: "message", role: "assistant", content: [] } }],
+          ["response.output_text.delta", { type: "response.output_text.delta", item_id: `m_${id}`, output_index: 0, content_index: 0, delta: text }],
+          ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: `m_${id}`, type: "message", role: "assistant", content: [{ type: "output_text", text }] } }],
+          ["response.completed", { type: "response.completed", response: { id, status: "completed", usage: { input_tokens: 40, output_tokens: 6, total_tokens: 46 } } }],
+        ])
+      const replyTool = (id, callId, name, args = "{}") =>
+        writeSse(res, [
+          ["response.created", { type: "response.created", response: { id, status: "in_progress" } }],
+          ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: `fc_${id}`, type: "function_call", call_id: callId, name, arguments: args } }],
+          ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: `fc_${id}`, type: "function_call", call_id: callId, name, arguments: args } }],
+          ["response.completed", { type: "response.completed", response: { id, status: "completed", usage: { input_tokens: 45, output_tokens: 8, total_tokens: 53 } } }],
+        ])
+
+      if (n === 1) return replyText("r1", "Main turn 1 done.")
+      if (n === 2) return replyText("r2", '{"suggestion":"Run tests"}')
+      if (n === 3) return replyText("r3", "Main turn 2 continued!")
+      if (n === 4) return replyTool("r4", "call_main_park", "ping", "{}")
+      if (n === 5) return replyText("r5", "Different-config helper done")
+      if (n === 6) return replyText("r6", "Main parked resumed!")
+      if (n === 7) return replyTool("r7", "call_so_1", "StructuredOutput", '{"ok":true}')
+      return replyText(`r${n}`, "Fallback")
+    })
+
+    const home = makeTempHome(mock.port)
+    const runtime = new AccountRuntime({ home, bin: found.bin, env: cleanEnv() })
+    const prevFinalGrace = process.env.CODEX_TUI_FINAL_GRACE_MS
+    const prevPark = process.env.CODEX_TUI_PARK_TIMEOUT_MS
+    const tools = [
+      { type: "function", function: { name: "ping", description: "Ping", parameters: { type: "object", properties: {} } } },
+      { type: "function", function: { name: "StructuredOutput", description: "Emit final JSON", parameters: { type: "object", properties: { ok: { type: "boolean" } } } } },
+    ]
+
+    try {
+      // 1. Main turn 1 with remote https image URL + inline data image with detail="low"
+      const r1 = await runtime.handleChatCompletion(
+        {
+          model: "gpt-6.3-astra",
+          stream: false,
+          tools,
+          messages: [
+            { role: "system", content: "You are main assistant." },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Check both images" },
+                { type: "image_url", image_url: { url: "https://example.com/remote.png" } },
+                { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=", detail: "low" } },
+              ],
+            },
+          ],
+        },
+        { sessionKey: "sess-v016" },
+      )
+      assert.equal(r1.status, 200)
+      assert.equal((await r1.json()).choices[0].message.content, "Main turn 1 done.")
+      const mainKey = mock.captured[0].body.prompt_cache_key
+      assert.equal(runtime.threads.size, 1)
+      assert.ok(JSON.stringify(mock.captured[0].body.input).includes("[image: https://example.com/remote.png]"))
+
+      // 2. Ephemeral composer_predictions / thread_sample fork on the SAME sessionKey & tools
+      //    MUST run on a separate throwaway thread and MUST NOT mutate/evict the main live thread!
+      const rSample = await runtime.handleChatCompletion(
+        {
+          model: "gpt-6.3-astra",
+          stream: false,
+          tools,
+          messages: [
+            { role: "system", content: "You are main assistant." },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Check both images" },
+                { type: "image_url", image_url: { url: "https://example.com/remote.png" } },
+                { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=", detail: "low" } },
+              ],
+            },
+            { role: "assistant", content: "Main turn 1 done." },
+            { role: "user", content: 'Predict the user\'s next message.\n\nReturn only JSON matching this schema: {"type":"object","properties":{"suggestion":{"type":["string","null"]}}}.' },
+          ],
+        },
+        { sessionKey: "sess-v016" },
+      )
+      assert.equal(rSample.status, 200)
+      assert.equal((await rSample.json()).choices[0].message.content, '{"suggestion":"Run tests"}')
+      assert.notEqual(mock.captured[1].body.prompt_cache_key, mainKey, "ephemeral side call must not reuse/pollute main live thread")
+      assert.equal(runtime.threads.size, 1, "ephemeral side call must release its thread immediately")
+
+      // 3. Real main turn 2 continues the ORIGINAL main live thread (exact same prompt_cache_key!)
+      const r2 = await runtime.handleChatCompletion(
+        {
+          model: "gpt-6.3-astra",
+          stream: false,
+          tools,
+          messages: [
+            { role: "system", content: "You are main assistant." },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Check both images" },
+                { type: "image_url", image_url: { url: "https://example.com/remote.png" } },
+                { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=", detail: "low" } },
+              ],
+            },
+            { role: "assistant", content: "Main turn 1 done." },
+            { role: "user", content: "Continue main task" },
+          ],
+        },
+        { sessionKey: "sess-v016" },
+      )
+      assert.equal(r2.status, 200)
+      assert.equal((await r2.json()).choices[0].message.content, "Main turn 2 continued!")
+      assert.equal(mock.captured[2].body.prompt_cache_key, mainKey, "main live thread must still match after side-call fork")
+
+      // 4. Main turn 3 parks a dynamic tool call; a mismatched-configKey helper with tools on the SAME sessionKey
+      //    MUST NOT abort the main parked turn!
+      const r3 = await runtime.handleChatCompletion(
+        {
+          model: "gpt-6.3-astra",
+          stream: false,
+          tools,
+          messages: [
+            { role: "system", content: "You are main assistant." },
+            { role: "user", content: "Call ping now" },
+          ],
+        },
+        { sessionKey: "sess-park-guard" },
+      )
+      const j3 = await r3.json()
+      assert.equal(j3.choices[0].finish_reason, "tool_calls")
+      assert.equal(runtime.parkedTurns.size, 1)
+      const parkedCacheKey = mock.captured[3].body.prompt_cache_key
+
+      const rHelper = await runtime.handleChatCompletion(
+        {
+          model: "gpt-6.3-astra",
+          stream: false,
+          tools,
+          messages: [
+            { role: "system", content: "You are a separate background helper with a different system prompt." },
+            { role: "user", content: "Helper ping" },
+          ],
+        },
+        { sessionKey: "sess-park-guard" },
+      )
+      assert.equal((await rHelper.json()).choices[0].message.content, "Different-config helper done")
+      assert.equal(runtime.parkedTurns.size, 1, "different-configKey request on same sessionKey must not abort main parked turn")
+
+      const r3Resume = await runtime.handleChatCompletion(
+        {
+          model: "gpt-6.3-astra",
+          stream: false,
+          tools,
+          messages: [
+            { role: "system", content: "You are main assistant." },
+            { role: "user", content: "Call ping now" },
+            j3.choices[0].message,
+            { role: "tool", tool_call_id: "call_main_park", content: "pong" },
+          ],
+        },
+        { sessionKey: "sess-park-guard" },
+      )
+      assert.equal((await r3Resume.json()).choices[0].message.content, "Main parked resumed!")
+      assert.equal(mock.captured[5].body.prompt_cache_key, parkedCacheKey)
+
+      // 5. StructuredOutput terminal tool uses short CODEX_TUI_FINAL_GRACE_MS and unloads cleanly via turnTransition!
+      for (const tid of [...runtime.threads.keys()]) runtime._releaseThread(tid)
+      process.env.CODEX_TUI_PARK_TIMEOUT_MS = "60000"
+      process.env.CODEX_TUI_FINAL_GRACE_MS = "180"
+      const rSo = await runtime.handleChatCompletion(
+        {
+          model: "gpt-6.3-astra",
+          stream: false,
+          tools,
+          messages: [{ role: "user", content: "Finish with StructuredOutput" }],
+        },
+        { sessionKey: "sess-so" },
+      )
+      const jSo = await rSo.json()
+      assert.equal(jSo.choices[0].message.tool_calls[0].function.name, "StructuredOutput")
+      assert.equal(runtime.parkedTurns.size, 1)
+
+      const deadline = Date.now() + 2500
+      while (runtime.parkedTurns.size > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      assert.equal(runtime.parkedTurns.size, 0, "StructuredOutput must reap after CODEX_TUI_FINAL_GRACE_MS")
+      await new Promise((r) => setTimeout(r, 150))
+      const loadedAfter = await runtime.rpc.request("thread/loaded/list", {})
+      assert.deepEqual(loadedAfter.data, [], "turnTransition abort must unload thread cleanly from codex app-server")
+      assert.equal(
+        runtime.rpc.stderrTail.some((l) => l.includes("No pending dynamic tool call found")),
+        false,
+        "turnTransition abort must avoid stale DynamicToolResponse warnings",
+      )
+    } finally {
+      if (prevFinalGrace === undefined) delete process.env.CODEX_TUI_FINAL_GRACE_MS
+      else process.env.CODEX_TUI_FINAL_GRACE_MS = prevFinalGrace
+      if (prevPark === undefined) delete process.env.CODEX_TUI_PARK_TIMEOUT_MS
+      else process.env.CODEX_TUI_PARK_TIMEOUT_MS = prevPark
+      await runtime.close()
+      await mock.close()
+      fs.rmSync(home, { recursive: true, force: true })
+    }
+  },
+)
