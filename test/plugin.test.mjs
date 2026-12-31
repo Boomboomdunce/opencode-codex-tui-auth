@@ -310,7 +310,16 @@ test("AccountPool swaps runtime on proxy change and retains draining state until
 test("CodexTuiPlugin queries magpie.proxy('https://chatgpt.com/') inside loader.fetch on each request", async () => {
   const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "codex-tui-magpie-proxy-"))
   const prevState = process.env.CODEX_TUI_STATE_DIR
+  const prevCodexPath = process.env.CODEX_PATH
   process.env.CODEX_TUI_STATE_DIR = tmpState
+  // Provide a tiny stub codex binary so this unit test stays deterministic on CI runners without codex installed.
+  const stubBin = path.join(tmpState, process.platform === "win32" ? "codex.cmd" : "codex")
+  fs.writeFileSync(
+    stubBin,
+    process.platform === "win32" ? "@echo codex-cli 0.180.0\r\n" : "#!/bin/sh\necho 'codex-cli 0.180.0'\n",
+    { mode: 0o755 },
+  )
+  process.env.CODEX_PATH = stubBin
   const probedUrls = []
   let activeProxy = "http://127.0.0.1:41001"
   try {
@@ -346,6 +355,8 @@ test("CodexTuiPlugin queries magpie.proxy('https://chatgpt.com/') inside loader.
     await shutdownPool()
     if (prevState === undefined) delete process.env.CODEX_TUI_STATE_DIR
     else process.env.CODEX_TUI_STATE_DIR = prevState
+    if (prevCodexPath === undefined) delete process.env.CODEX_PATH
+    else process.env.CODEX_PATH = prevCodexPath
     fs.rmSync(tmpState, { recursive: true, force: true })
   }
 })

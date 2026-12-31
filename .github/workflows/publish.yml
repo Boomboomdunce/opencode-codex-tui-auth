@@ -1,0 +1,62 @@
+name: Publish to npm
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - package.json
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - name: Syntax check
+        run: npm run check
+      - name: Node tests
+        run: HOME="$(mktemp -d)" npm test
+      - name: Bun tests
+        run: HOME="$(mktemp -d)" bun test test/*.test.mjs
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.repository == 'Boomboomdunce/opencode-codex-tui-auth' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Publish via npm Trusted Publishing (OIDC)
+        env:
+          npm_config_registry: https://registry.npmjs.org
+        run: |
+          set -euo pipefail
+          node -v
+          npm -v
+          name="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+          echo "Checking ${name}@${version} on npm..."
+          if [ "$(npm view "${name}@${version}" version 2>/dev/null || true)" = "${version}" ]; then
+            echo "${name}@${version} is already published on npm; skipping."
+            exit 0
+          fi
+          if ! npm publish --provenance --access public --registry=https://registry.npmjs.org; then
+            echo "::error::Failed to publish ${name}@${version} via OIDC. Bind Trusted Publisher on npm once with: npm trust github ${name} --file publish.yml --repo ${GITHUB_REPOSITORY} --allow-publish --registry=https://registry.npmjs.org/ -y"
+            exit 1
+          fi
