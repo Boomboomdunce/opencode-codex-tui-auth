@@ -12,7 +12,7 @@
   - 客户端工具通过原生 `dynamicTools` + `item/tool/call` 双向回调原名透传，保留名与前缀（`exec`、`wait`、`mcp__*`、超 128 字符工具名）自动透明映射还原；
   - 挂起等待工具结果期间保持原会话与上游 WebSocket 连接（支持 `turn/steer` 追加用户消息），最大限度保留服务端 Prompt Cache；
   - 冷启动或跨账号回放时通过 `thread/inject_items` 注入完整对话历史与工具记录，无粘贴长度限制。
-- **每账号独立隔离与资源回收**：每个登录账号拥有独立的 `CODEX_HOME`（`~/.local/state/codex-tui/accounts/<id>`，`cli_auth_credentials_store = "file"`、`thread_unload_delay_secs = 0`），自动继承 Magpie 配置的每账号代理；空闲线程自动卸载，空闲常驻进程自动退出。
+- **每账号独立隔离与资源回收**：每个登录账号拥有独立的 `CODEX_HOME`（`~/.local/state/codex-tui/accounts/<id>`，`cli_auth_credentials_store = "file"`、`thread_unload_delay_secs = 0`），通过 `magpie.proxy()` 实时跟随 Magpie 每账号代理变化（代理切换时自动平滑排空旧进程并切换新进程，不中断在途请求）；空闲线程自动卸载，空闲常驻进程自动退出，超限的 `logs_*.sqlite` 诊断日志自动清理。
 - **多种登录方式**：
   1. **ChatGPT 设备码登录（推荐 VPS / 无头服务器）**：`account/login/start` (`chatgptDeviceCode`)；
   2. **本机浏览器 OAuth 登录**：`account/login/start` (`chatgpt`)；
@@ -27,8 +27,9 @@
 在 Magpie 的 **插件 → 发现** 中搜索 **Codex (codex TUI)** 安装，或使用命令行安装：
 
 ```bash
+magpie plugin add opencode-codex-tui-auth
+# 或直接从 GitHub / 本地目录安装：
 magpie plugin add github:Boomboomdunce/opencode-codex-tui-auth
-# 或从本地目录安装：
 magpie plugin add /path/to/opencode-codex-tui-auth
 ```
 
@@ -50,6 +51,7 @@ magpie plugin add /path/to/opencode-codex-tui-auth
 | `CODEX_TUI_TURN_TIMEOUT_MS` | `900000` (15m) | 单步生成的最长超时时间 |
 | `CODEX_TUI_IDLE_TIMEOUT_MS` | `240000` (4m) | 流式响应无进展停滞超时上限（超时返回 HTTP 504） |
 | `CODEX_TUI_REQUIRE_CALLER` | `0` | 设为 `1` 时要求共享网关提供 `X-Magpie-Caller-Id` |
+| `CODEX_TUI_MAX_LOG_DB_MB` | `16` | 诊断库 `logs_*.sqlite*` 清理阈值（MiB），空闲或重启时自动清理（设为 `0` 关闭） |
 | `CODEX_TUI_NPM_REGISTRY` | `https://registry.npmjs.org` | 自动下载 `@openai/codex` 时使用的 npm 镜像地址 |
 
 ## 开发与测试

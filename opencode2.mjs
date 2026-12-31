@@ -48,7 +48,7 @@ export default {
   id: pkg.name,
   async setup(ctx) {
     for (const init of pluginsOf(v1)) {
-      const hooks = await init({ client: ctx?.client })
+      const hooks = await init({ client: ctx?.client, magpie: ctx?.magpie })
       if (!hooks || typeof hooks !== "object") continue
       const auth = hooks.auth
       const pid = auth?.provider || hooks.provider?.id

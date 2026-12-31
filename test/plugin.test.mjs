@@ -4,8 +4,17 @@ import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 import pluginDefault, { CodexTuiPlugin, PROVIDER_ID, shutdownPool } from "../index.mjs"
-import { homeOfAuth, parseAuthJson, readStoredAccountInfo } from "../lib/account.mjs"
+import {
+  buildCodexEnv,
+  getCodexLogsSize,
+  homeOfAuth,
+  maxLogDbBytes,
+  parseAuthJson,
+  pruneCodexLogs,
+  readStoredAccountInfo,
+} from "../lib/account.mjs"
 import { normalizeModelListResponse, toMagpieModelMap, writeCachedModels } from "../lib/models.mjs"
+import { AccountPool } from "../lib/pool.mjs"
 import { mapRateLimitsResponse } from "../lib/usage.mjs"
 import opencode2 from "../opencode2.mjs"
 
@@ -179,5 +188,164 @@ test("CODEX_TUI_REQUIRE_CALLER=1 rejects requests without X-Magpie-Caller-Id", a
     if (prev === undefined) delete process.env.CODEX_TUI_REQUIRE_CALLER
     else process.env.CODEX_TUI_REQUIRE_CALLER = prev
     await shutdownPool()
+  }
+})
+
+test("buildCodexEnv manages proxy overrides, direct mode, and default RUST_LOG=warn", () => {
+  const baseParent = {
+    PATH: "/usr/bin",
+    MAGPIE_INTERNAL: "secret",
+    OPENAI_API_KEY: "sk-leak",
+    HTTPS_PROXY: "http://host-shell:8080",
+    ALL_PROXY: "socks5://host-shell:1080",
+  }
+
+  // 1. Unmanaged proxy (older Magpie / standalone): keeps inherited proxy vars, injects RUST_LOG=warn
+  const unmanaged = buildCodexEnv("/tmp/acct-1", baseParent)
+  assert.equal(unmanaged.HTTPS_PROXY, "http://host-shell:8080")
+  assert.equal(unmanaged.ALL_PROXY, "socks5://host-shell:1080")
+  assert.equal(unmanaged.RUST_LOG, "warn")
+  assert.equal(unmanaged.MAGPIE_INTERNAL, undefined)
+  assert.equal(unmanaged.OPENAI_API_KEY, undefined)
+
+  // 2. Explicit proxy from magpie.proxy(): overrides all inherited proxy vars (including ALL_PROXY)
+  const proxied = buildCodexEnv("/tmp/acct-1", { ...baseParent, RUST_LOG: "debug" }, { proxy: "http://magpie:pw@127.0.0.1:34645", platform: "linux" })
+  assert.equal(proxied.HTTPS_PROXY, "http://magpie:pw@127.0.0.1:34645")
+  assert.equal(proxied.HTTP_PROXY, "http://magpie:pw@127.0.0.1:34645")
+  assert.equal(proxied.https_proxy, "http://magpie:pw@127.0.0.1:34645")
+  assert.equal(proxied.http_proxy, "http://magpie:pw@127.0.0.1:34645")
+  assert.equal(proxied.ALL_PROXY, undefined)
+  assert.equal(proxied.RUST_LOG, "debug")
+
+  // 3. Direct mode (proxy === ""): strips all inherited proxy vars so direct really goes direct
+  const direct = buildCodexEnv("/tmp/acct-1", baseParent, { proxy: "", platform: "linux" })
+  assert.equal(direct.HTTPS_PROXY, undefined)
+  assert.equal(direct.HTTP_PROXY, undefined)
+  assert.equal(direct.ALL_PROXY, undefined)
+  assert.equal(direct.https_proxy, undefined)
+  assert.equal(direct.RUST_LOG, "warn")
+})
+
+test("pruneCodexLogs removes oversized logs_*.sqlite* without touching auth/state files and respects 0=disabled", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-tui-logprune-"))
+  try {
+    fs.writeFileSync(path.join(dir, "auth.json"), '{"auth_mode":"chatgpt"}\n')
+    fs.writeFileSync(path.join(dir, "config.toml"), 'cli_auth_credentials_store = "file"\n')
+    fs.writeFileSync(path.join(dir, "state_5.sqlite"), Buffer.alloc(4096, 1))
+    fs.writeFileSync(path.join(dir, "logs_2.sqlite"), Buffer.alloc(6000, 2))
+    fs.writeFileSync(path.join(dir, "logs_2.sqlite-wal"), Buffer.alloc(5000, 3))
+    fs.writeFileSync(path.join(dir, "logs_2.sqlite-shm"), Buffer.alloc(1024, 4))
+
+    // Below threshold -> kept
+    assert.equal(getCodexLogsSize(dir).totalBytes, 12024)
+    const keep = pruneCodexLogs(dir, { maxBytes: 20_000 })
+    assert.equal(keep.pruned, false)
+    assert.ok(fs.existsSync(path.join(dir, "logs_2.sqlite")))
+
+    // Disabled via CODEX_TUI_MAX_LOG_DB_MB=0 -> kept
+    assert.equal(maxLogDbBytes({ CODEX_TUI_MAX_LOG_DB_MB: "0" }), 0)
+    const disabled = pruneCodexLogs(dir, { env: { CODEX_TUI_MAX_LOG_DB_MB: "0" } })
+    assert.equal(disabled.pruned, false)
+    assert.ok(fs.existsSync(path.join(dir, "logs_2.sqlite")))
+
+    // Above threshold -> removes logs_2.sqlite* only, preserves auth.json/config.toml/state_5.sqlite
+    const res = pruneCodexLogs(dir, { maxBytes: 8000 })
+    assert.equal(res.pruned, true)
+    assert.equal(res.freedBytes, 12024)
+    assert.equal(fs.existsSync(path.join(dir, "logs_2.sqlite")), false)
+    assert.equal(fs.existsSync(path.join(dir, "logs_2.sqlite-wal")), false)
+    assert.equal(fs.existsSync(path.join(dir, "logs_2.sqlite-shm")), false)
+    assert.equal(fs.existsSync(path.join(dir, "auth.json")), true)
+    assert.equal(fs.existsSync(path.join(dir, "config.toml")), true)
+    assert.equal(fs.existsSync(path.join(dir, "state_5.sqlite")), true)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("AccountPool swaps runtime on proxy change and retains draining state until in-flight op completes", async () => {
+  const pool = new AccountPool()
+  const home = "/tmp/codex-tui-pool-unit"
+  try {
+    // Same proxy reuses runtime
+    const rt1 = pool.get(home, { bin: "/usr/bin/codex", proxy: "http://127.0.0.1:1111" })
+    const rt1Again = pool.get(home, { bin: "/usr/bin/codex", proxy: "http://127.0.0.1:1111" })
+    assert.equal(rt1, rt1Again)
+
+    // Unstarted idle runtime updates proxy in place without creating draining entry
+    const rtUpdated = pool.get(home, { bin: "/usr/bin/codex", proxy: "http://127.0.0.1:2222" })
+    assert.equal(rtUpdated, rt1)
+    assert.equal(rt1.proxy, "http://127.0.0.1:2222")
+    assert.equal(pool.draining.size, 0)
+
+    // Simulate active runtime with in-flight work -> proxy switch detaches & marks draining
+    let closed = false
+    rt1.rpc = {
+      alive: true,
+      initialized: true,
+      close: async () => {
+        closed = true
+      },
+      request: async () => ({}),
+    }
+    rt1.busyOps = 1
+    const rt2 = pool.get(home, { bin: "/usr/bin/codex", proxy: "http://127.0.0.1:3333" })
+    assert.notEqual(rt2, rt1)
+    assert.equal(rt2.proxy, "http://127.0.0.1:3333")
+    assert.equal(rt1.draining, true)
+    assert.equal(pool.draining.has(rt1), true)
+    assert.equal(closed, false, "draining runtime must stay open while busyOps > 0")
+
+    // Once in-flight work finishes, draining runtime closes and removes itself from pool.draining
+    rt1.busyOps = 0
+    rt1._checkDrainOrIdle()
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(closed, true)
+    assert.equal(pool.draining.has(rt1), false)
+  } finally {
+    await pool.closeAll()
+  }
+})
+
+test("CodexTuiPlugin queries magpie.proxy('https://chatgpt.com/') inside loader.fetch on each request", async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "codex-tui-magpie-proxy-"))
+  const prevState = process.env.CODEX_TUI_STATE_DIR
+  process.env.CODEX_TUI_STATE_DIR = tmpState
+  const probedUrls = []
+  let activeProxy = "http://127.0.0.1:41001"
+  try {
+    const hooks = await CodexTuiPlugin({
+      magpie: {
+        proxy: async (url) => {
+          probedUrls.push(url)
+          return activeProxy
+        },
+      },
+    })
+    const imported = await hooks.auth.import([makeFakeAuthJson({ email: "proxytest@example.com" })])
+    const loaded = await hooks.auth.loader(async () => imported[0])
+
+    // Send malformed body so fetch reaches getRuntimeForAuth (and resolves proxy) cleanly before hitting upstream
+    const r1 = await loaded.fetch("codex-tui://local/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", messages: [] }),
+    })
+    assert.equal(r1.status, 400)
+
+    activeProxy = "http://127.0.0.1:41002"
+    const r2 = await loaded.fetch("codex-tui://local/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", messages: [] }),
+    })
+    assert.equal(r2.status, 400)
+
+    assert.deepEqual(probedUrls, ["https://chatgpt.com/", "https://chatgpt.com/"])
+  } finally {
+    await shutdownPool()
+    if (prevState === undefined) delete process.env.CODEX_TUI_STATE_DIR
+    else process.env.CODEX_TUI_STATE_DIR = prevState
+    fs.rmSync(tmpState, { recursive: true, force: true })
   }
 })

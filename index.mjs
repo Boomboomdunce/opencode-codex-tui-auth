@@ -42,7 +42,7 @@ function wireShutdown() {
   }
   process.once("beforeExit", stop)
   process.once("exit", () => {
-    for (const rt of pool.runtimes.values()) {
+    for (const rt of pool.allRuntimes()) {
       try {
         rt.rpc?.proc?.kill("SIGTERM")
       } catch {}
@@ -99,8 +99,20 @@ async function parseRequestBody(init) {
   return JSON.parse(String(raw))
 }
 
-export const CodexTuiPlugin = async ({ client } = {}) => {
+const PROXY_PROBE_URL = "https://chatgpt.com/"
+
+export const CodexTuiPlugin = async ({ client, magpie } = {}) => {
   wireShutdown()
+
+  const resolveProxy = async () => {
+    if (typeof magpie?.proxy !== "function") return undefined
+    try {
+      const p = await magpie.proxy(PROXY_PROBE_URL)
+      return typeof p === "string" ? p.trim() : ""
+    } catch {
+      return undefined
+    }
+  }
 
   const rememberAccount = async (auth, home) => {
     if (!auth || !home || typeof client?.auth?.set !== "function") return
@@ -120,7 +132,7 @@ export const CodexTuiPlugin = async ({ client } = {}) => {
     } catch {}
   }
 
-  const getRuntimeForAuth = async (auth, { signal, allowInstall = false } = {}) => {
+  const getRuntimeForAuth = async (auth, { signal, allowInstall = false, proxy } = {}) => {
     const home = homeOfAuth(auth)
     if (!home) {
       throw new CodexTuiError(401, "codex-tui: account is not signed in (missing isolated CODEX_HOME)", {
@@ -136,7 +148,7 @@ export const CodexTuiPlugin = async ({ client } = {}) => {
     if (!found.bin) {
       throw new CodexTuiError(503, found.error || "codex-tui: codex CLI is not installed")
     }
-    return pool.get(home, { bin: found.bin })
+    return pool.get(home, { bin: found.bin, proxy })
   }
 
   return {
@@ -243,7 +255,8 @@ export const CodexTuiPlugin = async ({ client } = {}) => {
         if (!found.bin) {
           return { windows: [], error: found.error, signIn: "kept" }
         }
-        const runtime = pool.get(home, { bin: found.bin })
+        const proxy = await resolveProxy()
+        const runtime = pool.get(home, { bin: found.bin, proxy })
         return readAccountUsage(runtime, { auth, signal, timed: timed === true })
       },
       loader: async (getAuth) => {
@@ -269,7 +282,8 @@ export const CodexTuiPlugin = async ({ client } = {}) => {
                   }),
                 )
               }
-              const runtime = await getRuntimeForAuth(auth, { signal: init.signal, allowInstall: false })
+              const proxy = await resolveProxy()
+              const runtime = await getRuntimeForAuth(auth, { signal: init.signal, allowInstall: false, proxy })
               const body = await parseRequestBody(init)
               const baseSession =
                 headerValue(hdrs, "x-codex-tui-session") ||
@@ -342,7 +356,8 @@ export const CodexTuiPlugin = async ({ client } = {}) => {
           if (!found.bin || !found.version || !isVersionSupported(found.version)) {
             return cached?.models?.length ? toMagpieModelMap(cached.models) : toMagpieModelMap(FALLBACK_MODELS)
           }
-          const runtime = pool.get(home, { bin: found.bin })
+          const proxy = await resolveProxy()
+          const runtime = pool.get(home, { bin: found.bin, proxy })
           const list = await fetchAccountModels(runtime, { signal: ctx?.signal })
           if (list.length > 0) return toMagpieModelMap(list)
         } catch {}

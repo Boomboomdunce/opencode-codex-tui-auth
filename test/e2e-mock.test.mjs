@@ -5,8 +5,9 @@ import http from "node:http"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { spawn } from "node:child_process"
 import { findSupportedCodex, isVersionSupported } from "../lib/codex-bin.mjs"
-import { AccountRuntime } from "../lib/pool.mjs"
+import { AccountPool, AccountRuntime } from "../lib/pool.mjs"
 
 const found = findSupportedCodex()
 const hasCodex = Boolean(found.bin && found.version && isVersionSupported(found.version))
@@ -986,6 +987,136 @@ test(
       if (prevMaxParked === undefined) delete process.env.CODEX_TUI_MAX_PARKED
       else process.env.CODEX_TUI_MAX_PARKED = prevMaxParked
       await runtime.close()
+      await mock.close()
+      fs.rmSync(home, { recursive: true, force: true })
+    }
+  },
+)
+
+test(
+  "E2E: AccountPool rotates daemon cleanly on proxy change while draining in-flight stream & prunes oversized logs_2.sqlite",
+  { skip: !hasCodex },
+  async () => {
+    let releaseSlowReq1 = null
+    const req1Started = new Promise((r) => {
+      releaseSlowReq1 = r
+    })
+    let finishReq1Stream = null
+
+    const mock = await startMockUpstream((_req, res, n) => {
+      if (n === 1) {
+        // Hold Req 1 mid-stream after first text delta so proxy switches while Req 1 is actively streaming!
+        res.writeHead(200, { "Content-Type": "text/event-stream" })
+        res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_p1", status: "in_progress" } })}\n\n`)
+        res.write(`event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { id: "m_p1", type: "message", role: "assistant", content: [] } })}\n\n`)
+        res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: "m_p1", output_index: 0, content_index: 0, delta: "Proxy1-" })}\n\n`)
+        releaseSlowReq1()
+        finishReq1Stream = () => {
+          res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: "m_p1", output_index: 0, content_index: 0, delta: "done" })}\n\n`)
+          res.write(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { id: "m_p1", type: "message", role: "assistant", content: [{ type: "output_text", text: "Proxy1-done" }] } })}\n\n`)
+          res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_p1", status: "completed", usage: { input_tokens: 15, output_tokens: 4, total_tokens: 19 } } })}\n\n`)
+          res.end()
+        }
+        return
+      }
+      writeSse(res, [
+        ["response.created", { type: "response.created", response: { id: `resp_p${n}`, status: "in_progress" } }],
+        ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: `m_p${n}`, type: "message", role: "assistant", content: [] } }],
+        ["response.output_text.delta", { type: "response.output_text.delta", item_id: `m_p${n}`, output_index: 0, content_index: 0, delta: `Reply-${n}` }],
+        ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: `m_p${n}`, type: "message", role: "assistant", content: [{ type: "output_text", text: `Reply-${n}` }] } }],
+        ["response.completed", { type: "response.completed", response: { id: `resp_p${n}`, status: "completed", usage: { input_tokens: 15, output_tokens: 3, total_tokens: 18 } } }],
+      ])
+    })
+
+    const home = makeTempHome(mock.port)
+    // Seed an oversized stale logs_2.sqlite (1.5 MiB) with CODEX_TUI_MAX_LOG_DB_MB=1 so startup prunes it cleanly.
+    const staleLogPath = path.join(home, "logs_2.sqlite")
+    fs.writeFileSync(staleLogPath, Buffer.alloc(1.5 * 1024 * 1024, 0x41))
+
+    const spawnedEnvs = []
+    const recordingSpawn = (bin, args, opts) => {
+      spawnedEnvs.push({
+        HTTPS_PROXY: opts?.env?.HTTPS_PROXY,
+        HTTP_PROXY: opts?.env?.HTTP_PROXY,
+        ALL_PROXY: opts?.env?.ALL_PROXY,
+        RUST_LOG: opts?.env?.RUST_LOG,
+      })
+      return spawn(bin, args, opts)
+    }
+
+    const baseEnv = {
+      ...cleanEnv(),
+      HTTPS_PROXY: "http://stale-host-proxy:9999",
+      CODEX_TUI_MAX_LOG_DB_MB: "1",
+    }
+    const pool = new AccountPool({ env: baseEnv, spawnFn: recordingSpawn })
+
+    try {
+      // 1. Start Req 1 on proxy A (streaming; pauses after first delta)
+      const rt1 = pool.get(home, { bin: found.bin, proxy: "http://127.0.0.1:11111" })
+      const res1Promise = rt1.handleChatCompletion({
+        model: "gpt-6.3-astra",
+        stream: true,
+        messages: [{ role: "user", content: "Turn on proxy A" }],
+      })
+      await req1Started
+      const res1 = await res1Promise
+      assert.equal(res1.status, 200)
+      assert.equal(spawnedEnvs.length, 1)
+      assert.equal(spawnedEnvs[0].HTTPS_PROXY, "http://127.0.0.1:11111")
+      assert.equal(spawnedEnvs[0].RUST_LOG, "warn")
+      // Verify stale 1.5 MiB logs_2.sqlite was pruned before codex started (fresh DB is << 1 MiB)
+      assert.ok(fs.statSync(staleLogPath).size < 512 * 1024, "oversized stale logs_2.sqlite must be pruned before spawn")
+
+      // 2. Switch proxy to B while Req 1 is STILL streaming on rt1!
+      const rt2 = pool.get(home, { bin: found.bin, proxy: "http://127.0.0.1:22222" })
+      assert.notEqual(rt2, rt1)
+      assert.equal(rt1.draining, true)
+      assert.equal(pool.draining.has(rt1), true)
+      assert.equal(rt1.rpc?.alive, true, "draining daemon must stay alive until Req 1 finishes")
+
+      // Req 2 runs immediately on rt2 with the new proxy B
+      const res2 = await rt2.handleChatCompletion({
+        model: "gpt-6.3-astra",
+        stream: false,
+        messages: [{ role: "user", content: "Turn on proxy B" }],
+      })
+      assert.equal(res2.status, 200)
+      const j2 = await res2.json()
+      assert.equal(j2.choices[0].message.content, "Reply-2")
+      assert.equal(spawnedEnvs.length, 2)
+      assert.equal(spawnedEnvs[1].HTTPS_PROXY, "http://127.0.0.1:22222")
+
+      // 3. Finish Req 1 stream -> completes cleanly with full text, then rt1 auto-closes & exits draining
+      finishReq1Stream()
+      const chunks1 = await readSse(res1)
+      const text1 = chunks1.map((c) => c.choices?.[0]?.delta?.content || "").join("")
+      assert.equal(text1, "Proxy1-done")
+      assert.equal(chunks1.at(-1).choices[0].finish_reason, "stop")
+
+      // Wait briefly for draining rt1 to finish SIGTERM close
+      const deadline = Date.now() + 3000
+      while (pool.draining.size > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      assert.equal(pool.draining.size, 0, "retired daemon must close automatically once its last turn finishes")
+      assert.equal(rt1.rpc, null)
+
+      // 4. Switch proxy to Direct ("") -> spawns rt3 with NO proxy env vars (even though baseEnv had stale HTTPS_PROXY)
+      const rt3 = pool.get(home, { bin: found.bin, proxy: "" })
+      assert.notEqual(rt3, rt2)
+      const res3 = await rt3.handleChatCompletion({
+        model: "gpt-6.3-astra",
+        stream: false,
+        messages: [{ role: "user", content: "Turn on direct" }],
+      })
+      assert.equal(res3.status, 200)
+      assert.equal(spawnedEnvs.length, 3)
+      assert.equal(spawnedEnvs[2].HTTPS_PROXY, undefined)
+      assert.equal(spawnedEnvs[2].HTTP_PROXY, undefined)
+      assert.equal(spawnedEnvs[2].ALL_PROXY, undefined)
+    } finally {
+      await pool.closeAll()
       await mock.close()
       fs.rmSync(home, { recursive: true, force: true })
     }
